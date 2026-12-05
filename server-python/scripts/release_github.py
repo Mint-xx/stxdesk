@@ -84,13 +84,22 @@ def warn(msg: str):
 
 # ---------------------------------------------------------------- 工具
 def run(cmd, cwd=None, timeout=1800, check=False) -> tuple[int, str]:
+    """执行命令并捕获输出。
+
+    ★ 不能用 `text=True`：Windows 下 subprocess 会用 GBK 解码管道，
+      gh 输出里有 UTF-8 的 emoji / 中文时直接抛
+      `UnicodeDecodeError: 'gbk' codec can't decode byte 0x93`，
+      而且是在 reader thread 里抛 —— 主流程看不到，只留一堆噪音。
+
+      正确做法：捕获 bytes，自己按 utf-8 → gbk 依次尝试解码。
+    """
     log("$ %s" % " ".join(str(c) for c in cmd))
     try:
         p = subprocess.run(
-            cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+            cmd, cwd=cwd, capture_output=True, timeout=timeout,
             shell=isinstance(cmd, str),
         )
-        out = (p.stdout or "") + (p.stderr or "")
+        out = _decode(p.stdout) + _decode(p.stderr)
         if check and p.returncode != 0:
             warn("command failed rc=%d: %s" % (p.returncode, out[-600:]))
         return p.returncode, out
@@ -100,6 +109,18 @@ def run(cmd, cwd=None, timeout=1800, check=False) -> tuple[int, str]:
         return -2, "command not found: %s" % cmd[0]
     except Exception as e:
         return -1, str(e)
+
+
+def _decode(raw: bytes | None) -> str:
+    """按 utf-8 → gbk → latin-1 依次尝试。"""
+    if not raw:
+        return ""
+    for enc in ("utf-8", "gbk", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except Exception:
+            continue
+    return raw.decode("utf-8", "replace")
 
 
 def have_gh() -> bool:
@@ -284,13 +305,40 @@ def gh_create_or_get(repo: str, tag: str, title: str,
 
 def gh_upload(repo: str, tag: str, path: Path, name: str,
               clobber: bool = True) -> bool:
-    cmd = ["gh", "release", "upload", tag, str(path),
+    """上传一个资产。
+
+    ★ 关键：`gh release upload` **默认用本地文件名**，无法直接指定远端的名字。
+      要让远端叫 `stxdesk.apk` 而本地是 `app-debug.apk`，必须先复制到
+      一个临时目录并改成目标名，再上传。否则链接
+      `/releases/latest/download/stxdesk.apk` 会是 404。
+
+      （`--clobber` 只解决同名覆盖，不解决改名。）
+    """
+    src = path
+    tmp_copy: Path | None = None
+    if path.name != name:
+        try:
+            tmpdir = Path(tempfile.gettempdir()) / "stxdesk-release" / "renamed"
+            tmpdir.mkdir(parents=True, exist_ok=True)
+            tmp_copy = tmpdir / name
+            if (tmp_copy.exists()
+                    and tmp_copy.stat().st_size == path.stat().st_size):
+                pass                      # 已有同尺寸副本，直接复用
+            else:
+                shutil.copy2(path, tmp_copy)
+            src = tmp_copy
+            log("  改名上传：%s -> %s" % (path.name, name))
+        except Exception as e:
+            warn("改名失败（将用原名上传）：%s" % e)
+            src = path
+
+    cmd = ["gh", "release", "upload", tag, str(src),
            "--repo", repo, "--clobber"]
     rc, out = run(cmd, timeout=1800)
     if rc != 0:
         warn("上传 %s 失败：%s" % (name, out[-500:]))
         return False
-    log("  ✓ %s (%.1f MB)" % (name, path.stat().st_size / 1024 / 1024))
+    log("  ✓ %s (%.1f MB)" % (name, src.stat().st_size / 1024 / 1024))
     return True
 
 
