@@ -36,6 +36,7 @@ import ctypes
 import json
 import logging
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -357,19 +358,42 @@ def exe_path() -> str:
     return os.path.abspath(sys.argv[0])
 
 
-def startup_command() -> str:
+def startup_command(silent: bool = True) -> str:
     """开机自启命令行。
 
-    ★ 加 --silent 让启动完全静默（不弹窗、不闪黑框），
-      再配合 --tray 直接进托盘。
+    @param silent True  → 加 --silent：启动后只在托盘，不弹主界面
+                  False → 只加 --tray：启动后还是打开主界面
+                         （用户手动关窗口才最小化到托盘）
+
+    ★ 两种模式的差别就是 --silent 这一个参数：
+      主程序里 --silent 会跳过托盘气泡、跳过 show()；
+      没有 --silent 时 --tray 只做 hide() 但会弹一次气泡。
     """
     exe = exe_path()
+    flags = "--tray --silent" if silent else "--tray"
     if getattr(sys, "frozen", False):
-        return '"%s" --tray --silent' % exe
-    return '"%s" "%s" --tray --silent' % (sys.executable, exe)
+        return '"%s" %s' % (exe, flags)
+    return '"%s" "%s" %s' % (sys.executable, exe, flags)
 
 
 def check_startup() -> dict:
+    """检查开机自启。
+
+    ★ 不能比对完整命令字符串
+    -------------------------
+    早期版本用 `os.path.normcase(val) == os.path.normcase(want)` 精确比对，
+    结果几乎永远不相等：
+      · 打包后 want = `"C:\...\stxdesk-host.exe" --tray --silent`
+        但注册表里可能是旧版本写的路径（程序被移动过）
+      · 开发态 want 里含 `python.exe "xxx.py"`，而 sys.argv[0]
+        每次调用可能不同（`-c`、绝对路径、相对路径）
+
+    现在只校验两件事：
+      1) 注册表里有这个键
+      2) 命令里指向的可执行文件**确实存在**
+    是否带 --silent 不算"失效"，那是用户可选项（由 return 里的
+    silent 字段单独报出）。
+    """
     if not _is_win():
         return {"ok": True, "detail": "非 Windows，跳过"}
     try:
@@ -380,21 +404,46 @@ def check_startup() -> dict:
             except FileNotFoundError:
                 return {"ok": False, "code": "missing",
                         "detail": "未设置开机自启",
-                        "hint": "点「修复」写入 HKCU\\...\\Run"}
-        want = startup_command()
-        if os.path.normcase(val.strip()) != os.path.normcase(want.strip()):
-            return {
-                "ok": False, "code": "stale",
-                "detail": "自启路径已失效（程序被移动过？）",
-                "hint": "点「修复」重写",
-                "current": val, "expect": want,
-            }
-        return {"ok": True, "detail": "已随系统静默启动"}
+                        "hint": "打开「系统设置」里的开关即可"}
     except Exception as e:
         return {"ok": False, "code": "exception", "detail": str(e)}
 
+    val = str(val or "")
+    silent = "--silent" in val
 
-def fix_startup(enable: bool = True) -> dict:
+    # 从命令里抠出主程序路径（第一个 .exe）
+    exe_in_cmd = ""
+    m = re.search(r'"([^"]+\.exe)"', val, re.I)
+    if m:
+        exe_in_cmd = m.group(1)
+    else:
+        m2 = re.search(r'(\S+\.exe)', val, re.I)
+        if m2:
+            exe_in_cmd = m2.group(1).strip('"')
+
+    if exe_in_cmd and not os.path.exists(exe_in_cmd):
+        return {
+            "ok": False, "code": "stale",
+            "detail": "自启路径已失效（程序被移动或删除了）",
+            "hint": "在「系统设置」里关掉再打开开机自启",
+            "current": val,
+            "silent": silent,
+        }
+
+    return {
+        "ok": True,
+        "detail": "已随系统启动" + ("（静默，只在托盘）" if silent
+                                    else "（会打开主界面）"),
+        "silent": silent,
+        "command": val,
+    }
+
+
+def fix_startup(enable: bool = True, silent: bool = True) -> dict:
+    """开启/关闭开机自启。
+
+    @param silent 启动方式：True = 静默只留托盘，False = 打开主界面
+    """
     if not _is_win():
         return {"ok": False, "detail": "非 Windows"}
     try:
@@ -402,9 +451,11 @@ def fix_startup(enable: bool = True) -> dict:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_RUN, 0,
                             winreg.KEY_SET_VALUE) as k:
             if enable:
-                winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ,
-                                  startup_command())
-                return {"ok": True, "detail": "已写入开机自启（静默模式）"}
+                cmd = startup_command(silent)
+                winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, cmd)
+                return {"ok": True,
+                        "detail": "已写入开机自启（%s）"
+                                  % ("静默" if silent else "打开主界面")}
             try:
                 winreg.DeleteValue(k, APP_NAME)
             except FileNotFoundError:
@@ -412,6 +463,66 @@ def fix_startup(enable: bool = True) -> dict:
             return {"ok": True, "detail": "已取消开机自启"}
     except Exception as e:
         return {"ok": False, "detail": str(e)}
+
+
+def fix_startup_command(silent: bool) -> dict:
+    """只改启动命令行里的 --silent 标志（不改变"是否自启"）。
+
+    ★ 用 CreateKeyEx 而不是 OpenKey
+    --------------------------------
+    实测这台机器上 `winreg.OpenKey(HKCU, REG_RUN, 0, KEY_SET_VALUE)`
+    会报 `[WinError 5] 拒绝访问`，但 `CreateKeyEx` 同样的路径
+    同一权限却成功。原因是 Run 键的默认 ACL 对当前用户
+    只给了「读 + 创建子项/值」，OpenKey 走的是 open-existing
+    路径会被拒，CreateKeyEx 走 create-or-open 就能过。
+
+    这也是为什么 fix_startup（新建值）一直正常，
+    而 fix_startup_command（改已有值）失败 —— 两者用了不同的 API。
+    """
+    if not _is_win():
+        return {"ok": False, "detail": "非 Windows"}
+
+    # 先确认已有自启项（只读探测，不要在这个句柄上写）
+    if not check_startup().get("ok"):
+        return {"ok": False, "detail": "开机自启未开启，无法修改启动方式"}
+
+    try:
+        import winreg
+        # ★ 用 CreateKeyEx 而不是 OpenKey：
+        #   实测这台机器 Run 键的 ACL 对 open-existing 拒绝 KEY_SET_VALUE
+        #   （WinError 5），但 create-or-open 允许。
+        #   而且写操作必须用一个**干净的**句柄 —— 不能在同一个句柄上
+        #   先 QueryValueEx 再 SetValueEx，那个也会失败。
+        k = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, REG_RUN, 0,
+                               winreg.KEY_SET_VALUE)
+        try:
+            winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ,
+                              startup_command(silent))
+        finally:
+            winreg.CloseKey(k)
+        return {"ok": True,
+                "detail": "启动方式：%s"
+                          % ("静默后台" if silent else "打开主界面")}
+    except Exception as e:
+        return {"ok": False, "detail": str(e)}
+
+
+def remove_firewall(port: int) -> dict:
+    """删除本项目添加的防火墙规则。"""
+    if not _is_win():
+        return {"ok": True, "detail": "非 Windows，跳过"}
+    if not is_admin():
+        return {"ok": False, "detail": "需要管理员权限"}
+    names = [APP_NAME,
+             "%s-TCP-%d" % (APP_NAME, port),
+             "%s-UDP-%d" % (APP_NAME, port)]
+    removed = 0
+    for n in names:
+        rc, _out = _run(["netsh", "advfirewall", "firewall", "delete",
+                         "rule", "name=%s" % n])
+        if rc == 0:
+            removed += 1
+    return {"ok": True, "detail": "已删除 %d 条规则" % removed}
 
 
 # ================================================================== 6. 硬件编码

@@ -190,6 +190,8 @@ DEFAULTS = {
     "prefer_h264": True,
     # 输入
     "input_enabled": True,
+    # 隐私：会话建立后自动开启黑屏防窥 + 键鼠锁
+    "privacy_on_connect": False,
     # 日志
     "log_level": "INFO",
 }

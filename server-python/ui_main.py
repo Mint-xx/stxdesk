@@ -430,6 +430,66 @@ class MainWindow(QMainWindow):
         self.lbl_encoder.setWordWrap(True)
         bcard.add(self.lbl_encoder)
 
+        # ---- 系统设置（开关直接生效，不用先跑自检）
+        #
+        # 用户的要求很明确：这些是"设置项"，不是"自检结果"。
+        # 之前只能跑自检 → 点修复，交互上反了。
+        # 现在做成开关：勾上立刻写注册表/加防火墙，取消立刻删。
+        # 自检卡片只负责"诊断"，修复按钮作为批量兜底保留。
+        scard2 = Card()
+        st = QLabel("系统设置")
+        st.setStyleSheet("font-size:13px;font-weight:600;")
+        scard2.add(st)
+
+        # 开机自启
+        self.chk_autostart = QCheckBox("开机自动启动")
+        self.chk_autostart.setToolTip(
+            "勾选后随 Windows 启动，不需要每次手动打开")
+        scard2.add(self.chk_autostart)
+
+        # 静默启动（依赖自启）
+        self.chk_silent_boot = QCheckBox("启动时不显示窗口（只留托盘图标）")
+        self.chk_silent_boot.setToolTip(
+            "勾选后开机启动只在右下角托盘有图标，不弹主界面。\n"
+            "取消勾选则每次启动都打开主界面。")
+        scard2.add(self.chk_silent_boot)
+
+        self.lbl_autostart_hint = QLabel("")
+        self.lbl_autostart_hint.setStyleSheet(
+            "color:%s;font-size:10px;" % C_DIM)
+        self.lbl_autostart_hint.setWordWrap(True)
+        scard2.add(self.lbl_autostart_hint)
+
+        # 防火墙
+        self.chk_firewall = QCheckBox("Windows 防火墙放行（8443 端口）")
+        self.chk_firewall.setToolTip(
+            "需要管理员权限。未勾选时首次连接 Windows 会弹窗询问，\n"
+            "选「允许访问」效果一样。")
+        scard2.add(self.chk_firewall)
+
+        self.lbl_fw_hint = QLabel("")
+        self.lbl_fw_hint.setStyleSheet(
+            "color:%s;font-size:10px;" % C_DIM)
+        self.lbl_fw_hint.setWordWrap(True)
+        scard2.add(self.lbl_fw_hint)
+
+        # 隐私默认值
+        self.chk_privacy_default = QCheckBox(
+            "连接时默认开启黑屏防窥")
+        self.chk_privacy_default.setToolTip(
+            "每次会话建立后自动关闭本机显示器、锁定键鼠。\n"
+            "（Ctrl+Alt+Del 始终可以解锁，这是 Windows 的逃生门）")
+        scard2.add(self.chk_privacy_default)
+
+        # 便携数据目录提示
+        self.lbl_data_dir = QLabel("")
+        self.lbl_data_dir.setStyleSheet(
+            "color:%s;font-size:10px;" % C_DIM)
+        self.lbl_data_dir.setWordWrap(True)
+        scard2.add(self.lbl_data_dir)
+
+        right.addWidget(scard2)
+
         right.addWidget(bcard)
 
         # 自检
@@ -482,6 +542,12 @@ class MainWindow(QMainWindow):
         self.cmb_close.currentIndexChanged.connect(self._on_close_behavior)
         self.cmb_encoder.currentIndexChanged.connect(self._on_encoder_mode)
 
+        # ---- 系统设置开关
+        self.chk_autostart.toggled.connect(self._on_autostart)
+        self.chk_silent_boot.toggled.connect(self._on_silent_boot)
+        self.chk_firewall.toggled.connect(self._on_firewall)
+        self.chk_privacy_default.toggled.connect(self._on_privacy_default)
+
         self.sig_state.connect(self._on_state)
         self.sig_stats.connect(self._on_stats)
         self.sig_toast.connect(self._on_toast)
@@ -508,12 +574,177 @@ class MainWindow(QMainWindow):
                 break
         self.cmb_encoder.blockSignals(False)
 
+        # ---- 系统设置开关：从真实系统状态初始化
+        #
+        # ★ 不能从配置读，必须问系统。
+        #   用户可能手动删了注册表项，或换了电脑导出配置过来 ——
+        #   配置说"开了"但实际没开，开关就会骗人。
+        self._sync_system_switches()
+
         # 首个 QR 生成
         QTimer.singleShot(200, self.refresh_identity)
         # 编码器探测放后台（ffmpeg -encoders 要 1~2 秒，不能卡界面）
         QTimer.singleShot(600, self._probe_encoder_async)
 
-    # ------------------------------------------------------------ 新增设置
+        # 自检卡片一进来就跑一次 —— 用户不用先点「开始检查」
+        # 才知道当前状态。修复按钮仍保留，用于批量兜底。
+        QTimer.singleShot(900, self._run_diag)
+
+    # ------------------------------------------------------------ 系统设置开关
+    #
+    # 设计原则
+    # ========
+    # 1. 开关 = 立刻生效，不是"标记后等自检修复"
+    # 2. 初始状态从**系统真实状态**读，不从配置读
+    #    （配置说开了但注册表被手动删了，开关不能骗人）
+    # 3. 失败要回滚开关 + 说明原因，不能出现"显示开了实际没开"
+    # 4. 静默启动依赖开机自启，自启关掉时静默开关也置灰
+
+    def _sync_system_switches(self):
+        """从系统读真实状态初始化四个开关（不触发信号）。"""
+        import diagnostics
+
+        # ---- 开机自启
+        try:
+            st = diagnostics.check_startup()
+            on = bool(st.get("ok"))
+            cmd = ""
+            if on:
+                # 从实际命令判断是否带 --silent
+                import winreg
+                with winreg.OpenKey(
+                        winreg.HKEY_CURRENT_USER,
+                        diagnostics.REG_RUN) as k:
+                    cmd, _ = winreg.QueryValueEx(k, diagnostics.APP_NAME)
+            silent = "--silent" in (cmd or "")
+        except Exception:
+            on, silent = False, False
+
+        for w in (self.chk_autostart, self.chk_silent_boot):
+            w.blockSignals(True)
+        self.chk_autostart.setChecked(on)
+        self.chk_silent_boot.setChecked(silent if on else True)
+        self.chk_silent_boot.setEnabled(on)
+        for w in (self.chk_autostart, self.chk_silent_boot):
+            w.blockSignals(False)
+
+        self.lbl_autostart_hint.setText(
+            "已加入启动项" + ("（静默，只在托盘显示）" if silent else "（会打开主界面）")
+            if on else "未加入启动项")
+
+        # ---- 防火墙
+        try:
+            from config import CFG
+            fst = diagnostics.check_firewall(int(CFG.get("port")))
+            fw_on = bool(fst.get("ok"))
+            fw_detail = str(fst.get("detail") or "")
+        except Exception:
+            fw_on, fw_detail = False, ""
+        self.chk_firewall.blockSignals(True)
+        self.chk_firewall.setChecked(fw_on)
+        self.chk_firewall.blockSignals(False)
+        if fw_on:
+            self.lbl_fw_hint.setText("规则已存在 · " + fw_detail[:60])
+        else:
+            self.lbl_fw_hint.setText(
+                "未放行" + ("（需要管理员权限）" if not diagnostics.is_admin() else ""))
+
+        # ---- 隐私默认值（这个存配置，没有系统状态）
+        try:
+            from config import CFG
+            self.chk_privacy_default.blockSignals(True)
+            self.chk_privacy_default.setChecked(
+                bool(CFG.get("privacy_on_connect")))
+            self.chk_privacy_default.blockSignals(False)
+        except Exception:
+            pass
+
+        # ---- 数据目录
+        try:
+            from config import DATA_DIR
+            self.lbl_data_dir.setText("数据目录：%s" % DATA_DIR)
+        except Exception:
+            pass
+
+    def _on_autostart(self, on: bool):
+        """开机自启开关。"""
+        import diagnostics
+        r = diagnostics.fix_startup(bool(on))
+        if not r.get("ok"):
+            # 失败回滚
+            self.chk_autostart.blockSignals(True)
+            self.chk_autostart.setChecked(not on)
+            self.chk_autostart.blockSignals(False)
+            self._toast("err", "设置开机自启失败：%s"
+                        % (r.get("detail") or "未知错误"))
+            return
+
+        self.chk_silent_boot.setEnabled(bool(on))
+
+        if on:
+            # 写注册表时带上当前的静默选择
+            silent = self.chk_silent_boot.isChecked()
+            diagnostics.fix_startup_command(silent)
+            cmd_tail = "（静默，只在托盘显示）" if silent else "（会打开主界面）"
+            self.lbl_autostart_hint.setText("已加入启动项" + cmd_tail)
+            self._toast("ok", "开机自启已开启")
+        else:
+            self.lbl_autostart_hint.setText("未加入启动项")
+            self._toast("ok", "开机自启已关闭")
+
+    def _on_silent_boot(self, on: bool):
+        """静默启动开关：只改注册表里的启动命令行。"""
+        if not self.chk_autostart.isChecked():
+            return
+        import diagnostics
+        r = diagnostics.fix_startup_command(bool(on))
+        if not r.get("ok"):
+            self.chk_silent_boot.blockSignals(True)
+            self.chk_silent_boot.setChecked(not on)
+            self.chk_silent_boot.blockSignals(False)
+            self._toast("err", "修改启动方式失败：%s" % r.get("detail"))
+            return
+        self.lbl_autostart_hint.setText(
+            "已加入启动项" + ("（静默，只在托盘显示）" if on else "（会打开主界面）"))
+        self._toast("ok", "启动方式：%s" % ("静默后台" if on else "打开主界面"))
+
+    def _on_firewall(self, on: bool):
+        """防火墙放行开关。"""
+        import diagnostics
+        from config import CFG
+        port = int(CFG.get("port"))
+
+        if on:
+            if not diagnostics.is_admin():
+                self.chk_firewall.blockSignals(True)
+                self.chk_firewall.setChecked(False)
+                self.chk_firewall.blockSignals(False)
+                self.lbl_fw_hint.setText("需要管理员权限（右键以管理员运行本程序）")
+                self._toast("err", "添加防火墙规则需要管理员权限")
+                return
+            r = diagnostics.fix_firewall(port)
+        else:
+            r = diagnostics.remove_firewall(port)
+
+        if not r.get("ok"):
+            self.chk_firewall.blockSignals(True)
+            self.chk_firewall.setChecked(not on)
+            self.chk_firewall.blockSignals(False)
+            self._toast("err", "修改防火墙失败：%s" % r.get("detail"))
+            return
+
+        self.lbl_fw_hint.setText(
+            "已放行 8443 端口" if on else "未放行（首次连接 Windows 会弹窗询问）")
+        self._toast("ok", "防火墙规则已%s" % ("添加" if on else "移除"))
+
+    def _on_privacy_default(self, on: bool):
+        """连接时默认开启黑屏防窥（存配置，会话建立时读取）。"""
+        from config import CFG
+        CFG.set("privacy_on_connect", bool(on))
+        self._toast("ok", "连接时%s自动开启黑屏防窥"
+                    % ("会" if on else "不会"))
+
+    # ------------------------------------------------------------ 原有设置
     def _on_close_behavior(self):
         """切换「关闭主窗口时」的行为，立即写配置。"""
         from config import CFG

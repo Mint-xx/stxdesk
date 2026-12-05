@@ -208,6 +208,19 @@ class PeerSession:
                 rt_set(connected=True)
                 import privacy
                 privacy.prevent_display_sleep(True)
+                # ---- 连接时自动开黑屏防窥（设置页开关控制）
+                #
+                # 在 connected 之后立刻做，而不是等 DataChannel 打开 ——
+                # 防窥的意义就是"对方一看到画面就看不到我本机屏幕"，
+                # 晚半秒就等于露了半秒。
+                try:
+                    from config import CFG
+                    if CFG.get("privacy_on_connect"):
+                        log.info("[%s] privacy_on_connect: 自动开启黑屏防窥",
+                                 self.session_id)
+                        privacy.privacy_on()
+                except Exception as e:
+                    log.warning("auto privacy failed: %s", e)
             if self.state in ("failed", "closed"):
                 await self.close()
 
