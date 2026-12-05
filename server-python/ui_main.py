@@ -141,6 +141,7 @@ class MainWindow(QMainWindow):
     sig_stats = pyqtSignal(dict)
     sig_toast = pyqtSignal(str, str)        # (level, message)
     sig_diag = pyqtSignal(dict)
+    sig_update = pyqtSignal(dict)
     sig_qr = pyqtSignal(str)                # 连接串
 
     def __init__(self, host=None):
@@ -516,10 +517,20 @@ class MainWindow(QMainWindow):
         # 关于
         acard = Card(padding=14)
         from config import VERSION
+        row_about = QHBoxLayout()
         self.lbl_about = QLabel(
             "stxdesk v%s   ·   P2P 直连，画面不经服务器" % VERSION)
         self.lbl_about.setStyleSheet("color:%s;font-size:11px;" % C_DIM)
-        acard.add(self.lbl_about)
+        row_about.addWidget(self.lbl_about, 1)
+        self.btn_check_update = QPushButton("检查更新")
+        self.btn_check_update.setFixedWidth(84)
+        row_about.addWidget(self.btn_check_update)
+        acard.add_layout(row_about)
+
+        self.lbl_update = QLabel("")
+        self.lbl_update.setStyleSheet("color:%s;font-size:10px;" % C_DIM)
+        self.lbl_update.setWordWrap(True)
+        acard.add(self.lbl_update)
         right.addWidget(acard)
 
         right.addStretch(1)
@@ -532,6 +543,7 @@ class MainWindow(QMainWindow):
         self.btn_refresh_mon.clicked.connect(self.refresh_monitors)
         self.btn_diag.clicked.connect(self._run_diag)
         self.btn_fix.clicked.connect(self._run_fix)
+        self.btn_check_update.clicked.connect(self._check_update)
         self.cmb_fps.currentIndexChanged.connect(self._push_quality)
         self.cmb_width.currentIndexChanged.connect(self._push_quality)
         self.sld_bitrate.valueChanged.connect(self._on_bitrate_slide)
@@ -552,6 +564,7 @@ class MainWindow(QMainWindow):
         self.sig_stats.connect(self._on_stats)
         self.sig_toast.connect(self._on_toast)
         self.sig_diag.connect(self._on_diag)
+        self.sig_update.connect(self._on_update_checked)
         self.sig_qr.connect(self._on_qr)
 
         # ---- 用配置里的当前值初始化两个新增下拉框
@@ -589,6 +602,68 @@ class MainWindow(QMainWindow):
         # 自检卡片一进来就跑一次 —— 用户不用先点「开始检查」
         # 才知道当前状态。修复按钮仍保留，用于批量兜底。
         QTimer.singleShot(900, self._run_diag)
+
+    # ------------------------------------------------------------ 检查更新
+    def _check_update(self):
+        """手动检查更新（点按钮触发）。
+
+        和启动时的静默检查（updater.auto_check(silent=True)）的区别：
+          · 静默检查只在有更新时弹窗，没更新什么都不说
+          · 手动检查必须给反馈 —— 用户点了按钮在等结果，
+            没反应会以为按钮坏了
+        """
+        self.btn_check_update.setEnabled(False)
+        self.btn_check_update.setText("检查中…")
+        self.lbl_update.setText("正在连接更新服务器…")
+
+        def work():
+            try:
+                import updater
+                r = updater.check()
+            except Exception as e:
+                r = {"ok": False, "error": str(e)}
+            self.sig_update.emit(r)
+
+        threading.Thread(target=work, daemon=True, name="UpdCheck").start()
+
+    def _on_update_checked(self, r: dict):
+        self.btn_check_update.setEnabled(True)
+        self.btn_check_update.setText("检查更新")
+
+        if not r.get("ok"):
+            err = str(r.get("error") or "无法连接更新服务器")
+            # 网络类错误说人话
+            low = err.lower()
+            if "timeout" in low or "timed out" in low:
+                msg = "连接超时（网络可能被拦截）"
+            elif "urlopen" in low or "connection" in low:
+                msg = "无法连接 GitHub（可能需要代理）"
+            elif "白名单" in err or "bad host" in low:
+                msg = "更新源配置有误"
+            else:
+                msg = err[:80]
+            self.lbl_update.setText("检查失败：%s" % msg)
+            self._toast("err", "检查更新失败")
+            return
+
+        cur = r.get("current", "?")
+        latest = r.get("latest", "?")
+        if r.get("has_update"):
+            self.lbl_update.setText(
+                "发现新版本 %s（当前 %s）· 点击弹窗更新" % (latest, cur))
+            self._toast("ok", "发现新版本 %s" % latest)
+            # 直接弹带进度条的更新窗
+            try:
+                from update_dialog import UpdateDialog
+                dlg = UpdateDialog(self, r)
+                dlg.exec_()
+            except Exception as e:
+                log.warning("update dialog failed: %s", e)
+                self.lbl_update.setText(
+                    "有新版本 %s，请到 GitHub Releases 下载" % latest)
+        else:
+            self.lbl_update.setText("已是最新版本（%s）" % cur)
+            self._toast("ok", "已是最新版本")
 
     # ------------------------------------------------------------ 系统设置开关
     #

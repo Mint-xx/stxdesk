@@ -217,11 +217,35 @@ def collect_assets(version: str, build_zip: bool = True) -> list[tuple[Path, str
         warn("未找到 %s（先跑 pyinstaller build.spec）" % host_exe)
 
     # ---- 2) 安装器
-    setup = BASE / "dist" / "stxdesk-Setup.exe"
-    if setup.exists():
+    #
+    # ★ 路径优先级（踩过的坑）
+    # -----------------------
+    # `server-python/dist/stxdesk-Setup.exe` 是早期 Inno Setup 留下的
+    # 113.6 MB 旧包 —— Inno 方案已废弃，但文件还躺在那儿。
+    # 如果只查这一个路径，Release 上永远传的是那个旧的、未签名的、
+    # 且按本项目实测根本跑不起来的包。
+    #
+    # 正确顺序：
+    #   1) dist-release/      ← make_installer_exe.py + 签名后的最终产物
+    #   2) build_setup/dist/  ← 同上，构建中间目录
+    #   3) dist/              ← 最后兜底（可能是 Inno 遗留）
+    setup_candidates = [
+        ROOT / "dist-release" / "stxdesk-Setup.exe",
+        BASE / "build_setup" / "dist" / "stxdesk-Setup.exe",
+        BASE / "dist" / "stxdesk-Setup.exe",
+    ]
+    setup = next((p for p in setup_candidates if p.exists()), None)
+    if setup is not None:
+        size_mb = setup.stat().st_size / 1024 / 1024
+        # 小于 150 MB 的一律警告 —— Inno 那个旧包是 113 MB，
+        # 正确产物（含 payload）应在 170 MB 左右。
+        if size_mb < 150:
+            warn("Setup.exe 只有 %.1f MB，疑似 Inno 旧包（应为 ~170 MB）：%s"
+                 % (size_mb, setup))
         assets.append((setup, "stxdesk-Setup.exe"))
+        log("安装器: %.1f MB  %s" % (size_mb, setup.parent.name))
     else:
-        warn("未找到 %s（先装 Inno Setup 再 iscc setup.iss）" % setup)
+        warn("未找到 stxdesk-Setup.exe（先跑 make_installer_exe.py）")
 
     # ---- 3) APK（release 优先，debug 只作为回退）
     apk_release = (ROOT / "client-android" / "app" / "build" / "outputs"

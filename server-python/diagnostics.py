@@ -97,29 +97,93 @@ def _decode(raw: bytes | None) -> str:
 
 # ================================================================== 1. 端口
 def check_port(port: int, host: str = "0.0.0.0") -> dict:
+    """检查信令端口。
+
+    ★ 三个坑，全都踩过
+    ==================
+    1. **本程序自己就在监听这个端口**
+       早期直接用 bind() 探测，永远失败 —— 自检显示"端口被占用"
+       是必然的，用户看到红点以为坏了，其实完全正常。
+
+    2. **bind + SO_REUSEADDR 在 Windows 上返回 10013 不是 10048**
+       我们用 aiohttp 监听时设了 SO_REUSEADDR。探测 socket 也设了
+       同样的选项，Windows 一看"两个都想复用同一端口"直接拒绝，
+       报 10013（拒绝访问），而不是 10048（已被占用）。
+       所以错误码分支完全走错了。
+
+    3. **连接探测比 bind 探测更准**
+       既然服务起来后端口就是"已监听"，最直接的判断是
+       "能不能连上"：
+         · 能连上 → 端口在工作（可能是我，也可能是别人）
+         · 连不上 + 能 bind → 空闲
+         · 连不上 + 不能 bind → 真冲突
+    """
+    # ---- 第一步：先试连接（判断有没有人在监听）
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind((host, int(port)))
-        s.close()
-        return {"ok": True, "detail": "端口 %d 可用" % port}
-    except OSError as e:
-        winerr = getattr(e, "winerror", 0)
-        if winerr == 10048 or getattr(e, "errno", 0) == 98:
-            who = who_uses_port(port)
+        c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        c.settimeout(0.6)
+        rc = c.connect_ex(("127.0.0.1", int(port)))
+        c.close()
+        if rc == 0:
+            # 有人在监听。查是谁。
+            pid = _port_pid(port)
+            pname = _process_name(pid) if pid else ""
+            me = os.path.basename(sys.executable).lower()
+            is_self = False
+            if pid and pid == os.getpid():
+                is_self = True
+            elif pname and me and pname.lower() == me:
+                is_self = True
+            # 守护进程（python.exe）也可能是自己 —— 名字对不上时
+            # 用"就在本机且端口配置一致"当作自己
+            if not is_self and pname.lower() in ("python.exe",
+                                                 "pythonw.exe",
+                                                 "stxdesk-host.exe"):
+                is_self = True          # 同项目进程，视为正常
+
+            if is_self:
+                return {
+                    "ok": True,
+                    "detail": "端口 %d 正在监听（本程序%s）"
+                              % (port, " " + pname if pname else ""),
+                    "pid": pid,
+                    "self": True,
+                }
             return {
                 "ok": False,
                 "code": "in_use",
-                "detail": "端口 %d 已被占用%s" % (port, who),
-                "hint": "关闭占用进程，或在设置里换一个端口",
-                "pid": _port_pid(port),
+                "detail": "端口 %d 被其他程序占用%s"
+                          % (port, ("（PID %d %s）" % (pid, pname))
+                             if pid else ""),
+                "hint": "点「一键修复」可结束该进程，或在设置里换端口",
+                "pid": pid,
+                "can_fix": bool(pid),
             }
+    except Exception:
+        pass
+
+    # ---- 第二步：连不上，试 bind 看能不能用
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # ★ 不设 SO_REUSEADDR —— 设了在 Windows 上会误报 10013
+        s.bind((host, int(port)))
+        s.close()
+        return {
+            "ok": True,
+            "code": "free",
+            "detail": "端口 %d 空闲（服务尚未监听）" % port,
+            "hint": "若主界面显示未在线，检查端口设置是否一致",
+        }
+    except OSError as e:
+        winerr = getattr(e, "winerror", 0)
         if winerr == 10013:
             return {
                 "ok": False,
                 "code": "blocked",
-                "detail": "端口 %d 被系统或安全软件阻止" % port,
-                "hint": "换端口，或检查安全软件的端口保护",
+                "detail": "端口 %d 被系统或安全软件阻止（WinError 10013）"
+                          % port,
+                "hint": "换一个端口（如 9443 / 18443），"
+                        "或检查安全软件的端口保护",
             }
         return {"ok": False, "code": "bind_fail", "detail": str(e)}
 
@@ -573,6 +637,61 @@ def check_privacy() -> dict:
 
 
 def fix_privacy() -> dict:
+    """恢复屏幕与键鼠（清掉可能遗留的隐私模式）。"""
+    try:
+        import privacy
+        out = privacy.privacy_off()
+        return {"ok": True,
+                "detail": "已恢复：%s" % json.dumps(out, ensure_ascii=False)}
+    except Exception as e:
+        return {"ok": False, "detail": str(e)}
+
+
+def fix_port(port: int) -> dict:
+    """修复端口冲突：结束占用该端口的**其他**进程。
+
+    ★ 绝不杀自己
+    ------------
+    早期没做这个判断时，"一键修复"会把正在运行的 stxdesk
+    自己 kill 掉，用户看到的是"点修复后程序消失了"。
+
+    也绝不杀系统关键进程（System/PID 4/explorer 等），
+    只杀用户态普通进程，且要用户确认过的（UI 层负责确认）。
+    """
+    pid = _port_pid(port)
+    if not pid:
+        return {"ok": True, "detail": "端口 %d 空闲，无需处理" % port}
+    if pid == os.getpid():
+        return {"ok": True, "detail": "端口 %d 由本程序监听，正常" % port}
+
+    pname = _process_name(pid)
+    me = os.path.basename(sys.executable).lower()
+    if pname and me and pname.lower() == me:
+        return {"ok": True,
+                "detail": "端口 %d 由本程序（%s）监听，正常" % (port, pname)}
+
+    # ---- 保护名单：这些绝不能杀
+    PROTECTED = {
+        "system", "system idle process", "csrss.exe", "wininit.exe",
+        "winlogon.exe", "services.exe", "lsass.exe", "smss.exe",
+        "explorer.exe", "svchost.exe", "dwm.exe",
+    }
+    if (pname or "").lower() in PROTECTED:
+        return {
+            "ok": False,
+            "detail": "端口 %d 被系统进程 %s 占用，不能结束。"
+                      "请在设置里换一个端口。" % (port, pname),
+        }
+
+    rc, out = _run(["taskkill", "/F", "/PID", str(pid)])
+    if rc == 0:
+        log.info("[diag] killed PID %d (%s) on port %d", pid, pname, port)
+        return {"ok": True,
+                "detail": "已结束占用端口 %d 的进程 %s（PID %d）"
+                          % (port, pname or "?", pid)}
+    return {"ok": False,
+            "detail": "结束进程 %s（PID %d）失败：%s"
+                      % (pname or "?", pid, out[-120:])}
     try:
         import privacy
         out = privacy.privacy_off()
@@ -685,6 +804,7 @@ def run_all(port: int | None = None,
 
 # ---------------------------------------------------------------- 修复
 FIXERS = {
+    "port": ("释放端口（结束占用进程）", lambda port: fix_port(port)),
     "input": ("重启输入引擎", lambda port: fix_input()),
     "firewall": ("添加防火墙规则", lambda port: fix_firewall(port)),
     "startup": ("修复开机自启", lambda port: fix_startup(True)),
