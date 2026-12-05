@@ -108,6 +108,10 @@ class RoomManager:
     def __init__(self):
         self.rooms: dict[str, Room] = {}
         self._pin_fails: dict[str, t.List[float]] = {}
+        # ---- 防爆破审计（供 UI 展示与排障）
+        #   [{ip, count, firstAt, lastAt, lockedUntil, banned}]
+        self.ban_log: t.List[dict] = []
+        self._lock = __import__("threading").RLock()
 
     # ---------------------------------------------------------- 房
     def room(self, device_id: str) -> Room:
@@ -126,23 +130,113 @@ class RoomManager:
 
     # ---------------------------------------------------------- PIN
     def check_pin(self, ip: str, pin: str) -> None:
-        """校验不通过抛 ProtocolError。带失败锁定。"""
+        """校验不通过抛 ProtocolError。带失败锁定（防爆破）。
+
+        策略
+        ----
+          · 同一 IP 连续失败 `pin_max_fails` 次（默认 5）→ 封禁
+            `pin_lock_seconds`（默认 600 秒 = 10 分钟）
+          · 封禁期间即使 PIN 正确也拒绝（防止暴力扫描在锁定窗口内
+            碰运气命中）
+          · 成功一次即清空该 IP 的失败记录
+          · 所有封禁事件写审计日志 + 进 ban_log，UI 可查
+
+        为什么不能只按"次数"不按"时间窗"
+        ---------------------------------
+        如果只数次数不清零，正常用户偶尔打错几次（换设备、记错）
+        也会被永久锁死。必须用滑动时间窗：只统计 `pin_lock_seconds`
+        内的失败，窗口外的自动过期。
+        """
         if not CFG.get("pin_required"):
             return
-        fails = [x for x in self._pin_fails.get(ip, [])
-                 if time.time() - x < CFG.get("pin_lock_seconds")]
-        if len(fails) >= CFG.get("pin_max_fails"):
-            left = int(CFG.get("pin_lock_seconds") -
-                       (time.time() - fails[0]))
-            raise P.ProtocolError("locked", "too many attempts, wait %ds" % max(0, left))
-        import hmac
-        if not hmac.compare_digest(str(pin), CFG.pin):
-            fails.append(time.time())
-            self._pin_fails[ip] = fails
-            log.warning("bad pin from %s (%d/%d)", ip, len(fails),
-                        CFG.get("pin_max_fails"))
-            raise P.ProtocolError("bad_pin", "wrong pin")
-        self._pin_fails.pop(ip, None)
+
+        now = time.time()
+        window = float(CFG.get("pin_lock_seconds") or 600)
+        max_fails = int(CFG.get("pin_max_fails") or 5)
+
+        with self._lock:
+            fails = [x for x in self._pin_fails.get(ip, [])
+                     if now - x < window]
+
+            # ---- 已封禁：直接拒绝（不给碰运气的机会）
+            if len(fails) >= max_fails:
+                left = int(window - (now - fails[0]))
+                self._audit_ban(ip, len(fails), left)
+                raise P.ProtocolError(
+                    "locked",
+                    "尝试次数过多，请 %d 分 %d 秒后再试"
+                    % (max(0, left) // 60, max(0, left) % 60),
+                )
+
+            import hmac
+            ok = hmac.compare_digest(str(pin), CFG.pin)
+            if not ok:
+                fails.append(now)
+                self._pin_fails[ip] = fails
+                remaining = max_fails - len(fails)
+                log.warning("bad pin from %s (%d/%d, 剩余 %d 次)",
+                            ip, len(fails), max_fails, remaining)
+                if remaining <= 0:
+                    self._audit_ban(ip, len(fails), int(window))
+                    raise P.ProtocolError(
+                        "locked",
+                        "连续错误 %d 次，已封禁 %d 分钟"
+                        % (max_fails, int(window) // 60),
+                    )
+                raise P.ProtocolError(
+                    "bad_pin", "密码错误（还可尝试 %d 次）" % remaining)
+
+            # ---- 成功：清空记录
+            self._pin_fails.pop(ip, None)
+            return
+
+    def _audit_ban(self, ip: str, count: int, seconds_left: int):
+        """记录一次封禁事件（内存 + 日志）。"""
+        now = time.time()
+        entry = {
+            "ip": ip,
+            "count": count,
+            "lockedUntil": now + seconds_left,
+            "secondsLeft": seconds_left,
+            "ts": now,
+        }
+        # 同一 IP 只保留最新一条
+        self.ban_log = [e for e in self.ban_log if e.get("ip") != ip]
+        self.ban_log.append(entry)
+        if len(self.ban_log) > 100:
+            self.ban_log.pop(0)
+        log.error("[SECURITY] IP %s 已封禁（连续错误 %d 次，%d 秒）",
+                  ip, count, seconds_left)
+
+    def ban_status(self) -> dict:
+        """给 UI / API 用的封禁状态。"""
+        now = time.time()
+        active = []
+        for e in self.ban_log:
+            left = int(e["lockedUntil"] - now)
+            if left > 0:
+                active.append({
+                    "ip": e["ip"],
+                    "count": e["count"],
+                    "secondsLeft": left,
+                })
+        return {
+            "active": active,
+            "total": len(self.ban_log),
+            "policy": {
+                "maxFails": int(CFG.get("pin_max_fails") or 5),
+                "lockSeconds": int(CFG.get("pin_lock_seconds") or 600),
+            },
+        }
+
+    def reset_bans(self) -> int:
+        """清空所有封禁（管理员手动解锁用）。"""
+        with self._lock:
+            n = len(self._pin_fails)
+            self._pin_fails.clear()
+            self.ban_log.clear()
+        log.info("[SECURITY] 手动清空 %d 个 IP 的封禁记录", n)
+        return n
 
     # ---------------------------------------------------------- 广播
     async def broadcast_stats(self, device_id: str, data: dict):

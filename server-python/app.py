@@ -396,13 +396,77 @@ def _boot_trace(tag: str, **kw):
 
 
 def _main_impl():
-    ap = argparse.ArgumentParser(description="stxdesk 被控端")
+    ap = argparse.ArgumentParser(
+        description="stxdesk 被控端",
+        epilog="无参数时启动 GUI + 托盘。",
+    )
     ap.add_argument("--port", type=int, default=None)
-    ap.add_argument("--tray", action="store_true", help="启动后最小化到托盘")
+    ap.add_argument("--tray", action="store_true",
+                    help="启动后最小化到托盘")
     ap.add_argument("--headless", action="store_true", help="无界面模式")
     ap.add_argument("--inspect", action="store_true", help="打印配置后退出")
-    ap.add_argument("--seconds", type=float, default=0, help="headless 下跑 N 秒")
+    ap.add_argument("--seconds", type=float, default=0,
+                    help="headless 下跑 N 秒")
+    # ---- 安装器 / 快捷方式用
+    ap.add_argument("--silent", action="store_true",
+                    help="静默启动：不显示窗口、不弹任何提示（开机自启用）")
+    ap.add_argument("--diagnose", action="store_true",
+                    help="跑全链路自检并打印结果（不启动服务）")
+    ap.add_argument("--fix", action="store_true",
+                    help="配合 --diagnose 使用：自检后自动修复")
+    ap.add_argument("--show-code", action="store_true",
+                    help="打印设备号与访问码后退出")
     args = ap.parse_args()
+
+    # ---- 这几个是"跑完就退"的运维命令，不需要 DPI / GUI
+    if args.show_code:
+        _boot_trace("show-code")
+        try:
+            # 无控制台时（windowed exe）用消息框显示
+            if sys.stdout is None or not getattr(sys.stdout, "write", None):
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(
+                    0,
+                    "设备号：%s\n访问码：%s\n\n在手机 App 里输入即可连接。"
+                    % (CFG.device_id, CFG.pin),
+                    "stxdesk 接入码", 0x40)
+            else:
+                print("设备号：%s" % CFG.device_id)
+                print("访问码：%s" % CFG.pin)
+        except Exception as e:
+            _boot_trace("show-code-failed", error=str(e))
+        return 0
+
+    if args.diagnose:
+        _boot_trace("diagnose")
+        import json as _json
+        import diagnostics
+        try:
+            r = diagnostics.auto_fix(args.port) if args.fix \
+                else diagnostics.run_all(args.port)
+        except Exception as e:
+            _boot_trace("diagnose-failed", error=str(e))
+            return 1
+        text = _json.dumps(r, ensure_ascii=False, indent=2)
+        if sys.stdout is not None and getattr(sys.stdout, "write", None):
+            print(text)
+        else:
+            # windowed exe：把结果写到文件并弹框告知路径
+            try:
+                from config import LOG_DIR
+                p = LOG_DIR / "diagnose.json"
+                p.write_text(text, encoding="utf-8")
+                import ctypes
+                summary = ("通过 %d/%d" % (r.get("passed", 0),
+                                          r.get("total", 0)))
+                if r.get("hard_fail"):
+                    summary += "\n需处理：" + "、".join(r["hard_fail"])
+                ctypes.windll.user32.MessageBoxW(
+                    0, summary + "\n\n详细结果：" + str(p),
+                    "stxdesk 自检", 0x40)
+            except Exception:
+                pass
+        return 0 if not (r.get("hard_fail") or []) else 1
 
     _boot_trace("dpi")
     set_dpi_aware()
@@ -421,9 +485,11 @@ def _main_impl():
         run_headless(args.port, args.seconds)
         return 0
 
+    # --silent 隐含 --tray（开机自启场景）
+    start_hidden = bool(args.tray or args.silent)
     try:
-        _boot_trace("gui")
-        return run_gui(args.port, args.tray)
+        _boot_trace("gui", hidden=start_hidden)
+        return run_gui(args.port, start_hidden)
     except Exception as e:
         import traceback
         _boot_trace("gui_failed", error=str(e))

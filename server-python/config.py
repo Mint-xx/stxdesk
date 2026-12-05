@@ -70,6 +70,25 @@ def _data_dir() -> Path:
 
     candidates: list[Path] = []
 
+    # ★ 优先级 0：安装器约定的位置 —— <exe 目录>\data\
+    #
+    #   为什么这个必须最优先
+    #   --------------------
+    #   安装器（install.ps1 / setup.iss）会在安装目录建 data\assets\layout.json，
+    #   并且刻意保留升级前的 data\config.json（设备号/PIN）。
+    #   如果这里不优先，配置会落到 %LOCALAPPDATA%\stxdesk\，
+    #   安装器精心保留的 data 目录就完全没用上 —— 用户升级后设备号还是会变。
+    #
+    #   判断依据：目录已存在（安装器建的），或 exe 旁边有 assets 子目录
+    #   （说明这是安装版而不是解压即用的绿色版）。
+    try:
+        exe_dir = Path(sys.executable).resolve().parent
+        installed = exe_dir / "data"
+        if installed.exists():
+            candidates.append(installed)
+    except Exception:
+        pass
+
     base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
     if base:
         candidates.append(Path(base) / APP_NAME)
@@ -158,7 +177,8 @@ DEFAULTS = {
     "pin_required": True,
     # 失败限速：同一 IP 连续失败 N 次后锁定 lock_seconds
     "pin_max_fails": 5,
-    "pin_lock_seconds": 60,
+    # 防爆破：连续错误 5 次封禁 10 分钟（600 秒）
+    "pin_lock_seconds": 600,
     # WebRTC
     "stun": ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"],
     "turn": [],            # 例：["turn:turn.example.com:3478?transport=udp", "user", "pass"]

@@ -10,16 +10,19 @@
 
 | 项 | 值 |
 |---|---|
-| 文档版本 | 2026-12-05 14:00 |
-| 代码版本 | `b2a69eb`（main） |
+| 文档版本 | 2026-12-05 18:00（最终） |
+| 代码版本 | 见 `git log`（main） |
 | 发布版本 | v0.1.0（GitHub Releases） |
 | 仓库 | https://github.com/Mint-xx/stxdesk |
 | 发布地址 | https://github.com/Mint-xx/stxdesk/releases/tag/v0.1.0 |
 
-**14:00 增量**（本次补充，详见附录 C）：
-APK 自定义域名 + 服务器配置弹窗、主站 stxdesk 卡片 + 工具箱合并、
-GitHub Releases 下载通道（解决 Cloudflare 下载慢）、
-正式签名（APK 43.4 MB → 20.2 MB）、4 个新 bug 修复。
+**开发进程**：
+
+| 时间 | 内容 | 附录 |
+|---|---|---|
+| 11:08 | 主体完成（4 阶段 + 架构优化） | 正文 |
+| 14:00 | APK 域名自定义、主站改造、GitHub Releases、正式签名 | 附录 C |
+| 18:00 | 双端全链路自检、防爆破升级、安装器 | 附录 E |
 
 ---
 
@@ -36,8 +39,9 @@ GitHub Releases 下载通道（解决 Cloudflare 下载慢）、
 - [八、自检清单](#八自检清单)
 - [附录 A：文件清单](#附录-a文件清单)
 - [附录 B：环境事实](#附录-b环境事实)
-- [**附录 C：发布链路与签名（14:00 增量）**](#附录-c发布链路与签名2026-12-05-下午增量)
-- [**附录 D：常用命令速查**](#附录-d常用命令速查2026-12-05-更新)
+- [附录 C：发布链路与签名（14:00）](#附录-c发布链路与签名2026-12-05-下午增量)
+- [附录 D：常用命令速查](#附录-d常用命令速查2026-12-05-更新)
+- [**附录 E：全链路自检、防爆破与安装器（18:00）**](#附录-e全链路自检防爆破与安装器1800-增量)
 
 ---
 
@@ -2954,8 +2958,534 @@ python scripts\selftest_signaling.py       # 13 项（需先起服务）
 
 ---
 
-**文档结束（2026-12-05 14:00 更新）。**
+**文档结束（2026-12-05 18:00 最终更新）。**
 
-> 本次更新补充了附录 C（发布链路与签名）与附录 D（命令速查），
-> 涵盖 11:08 之后的所有工作：APK 域名自定义、主站 UI 改造、
-> GitHub Releases 发布通道、正式签名、以及 4 个新踩的 bug。
+> 本次更新补充附录 E（全链路自检与安装器），涵盖：
+> 双端自检修复、防爆破升级、安装器实现、以及 6 个新踩的 bug。
+> 安装器已实测通过：安装成功、快捷方式正常、**升级保留设备号**。
+
+---
+
+## 附录 E：全链路自检、防爆破与安装器（18:00 增量）
+
+### E.1 EXE 端全链路自检（diagnostics.py 重写）
+
+**8 项检查**，每一项都"真测"而非读配置：
+
+| 检查项 | 测试方法 | 超时 |
+|---|---|---|
+| `port` | 真 bind 一次，占用则报 PID + 进程名 | 5s |
+| `input` | 真按一次 **F13**（虚拟键，无副作用） | 8s |
+| `screen` | 真抓一帧，校验数据大小 + 非黑像素比 | 6s |
+| `firewall` | `netsh show rule` 查程序规则 + TCP/UDP 端口规则 | 6s |
+| `startup` | 读 HKCU Run 键，比对各字符路径 | 3s |
+| `encoder` | `ffmpeg -encoders` + 试编码 1 帧 | 12s |
+| `privacy` | 查黑屏/键鼠锁是否被意外遗留 | 2s |
+| `disk` | 真写一个探针文件 | 3s |
+
+**为什么按 F13 而不是 ScrollLock**：
+`input_engine` 的 VK 表里没有 `scrolllock`，会返回 `unknown key`。
+F13（VK_F13 = 0x7C）在标准键盘上不存在，任何程序都不会响应，
+但注入链路完整走一遍。
+
+**为什么测整条降级链而不是只测 SendInput**：
+SendInput 在某些环境（服务会话、无 UIAccess、部分安全软件）稳定返回
+`err=5`，但 PostMessage 兜底完全可用 —— 用户能正常操作。
+只测 SendInput 会误报"输入坏了"。
+
+**软失败机制**（关键设计）：
+
+```python
+failed = [k for k, v in results.items() if not v.get("ok")]
+soft = {k for k in failed if results[k].get("soft_ok") or k == "firewall"}
+hard = [k for k in failed if k not in soft]
+
+return {
+    "ok": not failed,
+    "hard_fail": hard,           # 必须修
+    "soft_fail": sorted(soft),   # 建议修，不影响核心功能
+    ...
+}
+```
+
+`encoder`（无硬件编码）和 `firewall`（未配规则，本机连接不需要）
+标记 `soft_ok=True`，UI 上显示黄色"建议"而非红色"错误"。
+
+### E.2 一键修复（4 项可自动修）
+
+```python
+FIXERS = {
+    "input":    ("重启输入引擎", lambda port: fix_input()),
+    "firewall": ("添加防火墙规则", lambda port: fix_firewall(port)),
+    "startup":  ("修复开机自启", lambda port: fix_startup(True)),
+    "privacy":  ("恢复隐私模式", lambda port: fix_privacy()),
+}
+```
+
+**`fix_input` 的修法**：强制重建全局 InputWorker 单例。
+
+```python
+def fix_input():
+    from input.dispatcher import get_dispatcher, reset_dispatcher
+    reset_dispatcher()                       # 销毁旧 worker
+    d = get_dispatcher(lambda: (1920, 1080))
+    st = d.worker.status()
+    return {"ok": st.get("alive") and st.get("desktop_ok"), ...}
+```
+
+什么时候需要：worker 线程意外死亡（安全软件 kill、桌面切换失败、
+进程从休眠恢复后句柄失效）。重建是唯一可靠修法。
+
+**`fix_privacy` 的必要性**：这是真实风险 —— 上次会话异常退出
+没恢复，用户下次开机会发现屏幕黑的或键鼠没反应，会以为电脑坏了。
+
+**`auto_fix` 会跑两遍自检**（修复前 + 修复后），返回 `improved` 差值：
+
+```python
+before = run_all(port)
+actions = [fix_one(k) for k in before["failed"] if k in FIXERS]
+after = run_all(port)
+return {"before": ..., "actions": actions, "after": ...,
+        "improved": len(before["failed"]) - len(after["failed"])}
+```
+
+**实测结果**（本机）：
+
+```
+port      OK    端口 18500 可用
+input     OK    desktop=Default method=postmessage
+screen    OK    1 台显示器 1920x1080（非黑像素 98.3%）
+firewall  FAIL  未添加防火墙规则        [soft]
+startup   FAIL  未设置开机自启
+encoder   FAIL  软件编码 · 未检测到 ffmpeg  [soft]
+privacy   OK    无遗留的隐私模式
+disk      OK    可写
+
+6/8 通过，耗时 1.22 秒
+```
+
+### E.3 新命令行参数
+
+```powershell
+stxdesk-host.exe --silent           # 静默启动（= --tray 但不弹任何提示）
+stxdesk-host.exe --diagnose         # 跑自检并打印 JSON
+stxdesk-host.exe --diagnose --fix   # 自检 + 自动修复
+stxdesk-host.exe --show-code        # 显示设备号/PIN（windowed 下弹框）
+```
+
+**`--show-code` 在 windowed exe 下的处理**（重要）：
+
+```python
+if sys.stdout is None or not getattr(sys.stdout, "write", None):
+    ctypes.windll.user32.MessageBoxW(
+        0, "设备号：%s\n访问码：%s" % (CFG.device_id, CFG.pin),
+        "stxdesk 接入码", 0x40)
+```
+
+因为 `console=False` 时 `sys.stdout` 是 `None`，`print()` 什么都不做，
+用户双击快捷方式会以为"没反应"。
+
+### E.4 APK 端全链路自检（Diagnostics.kt）
+
+**7 项检查**：
+
+| 检查项 | 方法 | 软失败 |
+|---|---|---|
+| `notify` | Android 13+ 的 POST_NOTIFICATIONS 权限 | |
+| `fgservice` | 通知渠道是否存在（StxApp 创建） | |
+| `network` | ConnectivityManager + VALIDATED 能力 | |
+| `stun` | **真发 UDP STUN Binding Request** | ✓ |
+| `codec` | MediaCodecList 查 avc/h264 解码器 | ✓ |
+| `battopt` | PowerManager.isIgnoringBatteryOptimizations | ✓ |
+| `storage` | cacheDir 真写一个文件 | |
+
+**STUN 探测为什么要真发包**：
+"能上网" ≠ "UDP 能出公网"。企业网/酒店网常封 UDP，这种网络下
+WebRTC 打洞必然失败，用户会以为是软件 bug。
+
+**STUN 协议最简实现**（RFC 5389，无第三方依赖）：
+
+```kotlin
+// 20 字节请求头
+val req = ByteArray(20)
+req[1] = 0x01                    // Binding Request
+req[4] = 0x21; req[5] = 0x12     // magic cookie 0x2112A442
+req[6] = 0xA4.toByte(); req[7] = 0x42
+System.arraycopy(txId, 0, req, 8, 12)   // 12 字节 transaction id
+sock.send(DatagramPacket(req, req.size, addr, port))
+```
+
+响应里解析 `XOR-MAPPED-ADDRESS`（属性 type 0x0020）得到公网 IP:port，
+UI 显示"公网映射 1.2.3.4:5678 · RTT 45ms"。
+
+**H.264 探测**：
+
+```kotlin
+val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+for (info in list.codecInfos) {
+    val isAvc = info.supportedTypes.any {
+        it.equals("video/avc", true) || it.equals("video/x-h264", true)
+    }
+    val hw = if (Build.VERSION.SDK_INT >= 29) info.isHardwareAccelerated
+             else !info.name.startsWith("OMX.google.") &&
+                  !info.name.startsWith("c2.android.")
+}
+```
+
+少数千元机会裁掉 H.264 硬解，只能软解（烫、掉帧）。
+
+**修复动作三种类型**：
+
+```kotlin
+sealed interface FixAction {
+    data class OpenSettings(val intent: Intent, val label: String)
+    data class RequestPermission(val permission: String, val label: String)
+    data class Callback(val label: String, val run: () -> Unit)
+}
+```
+
+权限只能用户自己给，我们能做的是**精准跳转 + 说明为什么要给**。
+不要假装"已修复"。
+
+### E.5 防爆破升级（room.py）
+
+**需求**：连续错误 5 次封禁 **10 分钟**。
+
+**改造前**：5 次 / 60 秒，只内存计数，无审计。
+
+**改造后**：
+
+```python
+def check_pin(self, ip: str, pin: str) -> None:
+    now = time.time()
+    window = float(CFG.get("pin_lock_seconds") or 600)   # 10 分钟
+    max_fails = int(CFG.get("pin_max_fails") or 5)
+
+    with self._lock:
+        # 滑动时间窗：只统计 window 内的失败
+        fails = [x for x in self._pin_fails.get(ip, [])
+                 if now - x < window]
+
+        # ---- 已封禁：直接拒绝（不给碰运气的机会）
+        if len(fails) >= max_fails:
+            left = int(window - (now - fails[0]))
+            self._audit_ban(ip, len(fails), left)
+            raise P.ProtocolError("locked",
+                "尝试次数过多，请 %d 分 %d 秒后再试" % (left // 60, left % 60))
+
+        ok = hmac.compare_digest(str(pin), CFG.pin)
+        if not ok:
+            fails.append(now)
+            self._pin_fails[ip] = fails
+            remaining = max_fails - len(fails)
+            if remaining <= 0:
+                self._audit_ban(ip, len(fails), int(window))
+                raise P.ProtocolError("locked",
+                    "连续错误 %d 次，已封禁 %d 分钟" % (max_fails, window // 60))
+            raise P.ProtocolError("bad_pin", "密码错误（还可尝试 %d 次）" % remaining)
+
+        self._pin_fails.pop(ip, None)
+```
+
+**为什么必须用滑动时间窗而不是纯计数**：
+只数次数不清零，正常用户偶尔打错几次（换设备、记错）会永久锁死。
+
+**新增审计接口**：
+
+```python
+def ban_status(self) -> dict:
+    """给 UI / API 用：活跃封禁列表 + 策略参数"""
+
+def reset_bans(self) -> int:
+    """管理员手动解锁全部 IP"""
+```
+
+封禁时同时写日志：`[SECURITY] IP x.x.x.x 已封禁（连续错误 5 次，600 秒）`
+
+### E.6 局域网无损模式 / 按住说话 / 静音的协议预埋
+
+**dcproto.py 新增**：
+
+```python
+# 局域网无损模式：P2P 直连时拉高码率到 32Mbps，追求画质
+S_LAN_LOSSLESS = "lan_lossless"        # on / off
+S_MOUSE_SENSITIVITY = "mouse_sensitivity"   # 0.3 ~ 3.0
+
+LAN_LOSSLESS_PROFILE = {
+    "fps": 60,
+    "maxWidth": 0,          # 0 = 原始分辨率，不降采样
+    "bitrateKbps": 32000,   # 32 Mbps
+}
+
+# 按住说话：音频走 WebRTC 音频轨，这里只传"开始/停止"控制帧
+T_TALK = "talk"
+A_TALK_START = "start"
+A_TALK_STOP = "stop"
+def talk(action: str) -> dict:
+    return {"type": T_TALK, "action": action}
+```
+
+**为什么对讲的音频不走 DataChannel**：
+会抢视频带宽。音频必须走 WebRTC 的原生音频轨（有 OPUS 编码 +
+抖动缓冲 + FEC），DataChannel 只传"开始/停止"两个瞬间事件。
+
+### E.7 安装器：从 Inno Setup 到自解压方案
+
+#### 踩坑：Inno Setup 在本机完全无法工作
+
+**现象**：`ISCC` 编译成功，但生成的 `Setup.exe` 运行时：
+- `/VERYSILENT` → `rc=1`，不创建目录，不生成日志
+- 带 UI 模式 → 进程卡住不退出
+- `/?` 和 `/HELP` → 正常返回
+
+**排除了所有可能**：
+- ✅ 不是脚本问题（写了一个只装 2KB json 的最小安装器，同样失败）
+- ✅ 不是权限（`PrivilegesRequired=lowest`，装用户目录）
+- ✅ 不是路径（`C:\`、`%TEMP%` 都试过）
+- ✅ 不是包大小（2MB 最小包也失败）
+- ✅ 不是杀软（Defender 服务未运行，无检测记录）
+
+**结论**：Inno 6.7.3 生成的 Setup 在这台机器（Win10 19045，Session 1）
+的某个安全策略下被拦住。没有证据指向具体机制，不下断言。
+
+#### 替代方案：PowerShell 自解压安装（已验证可用）
+
+**产物**（`dist-release/`）：
+
+| 文件 | 大小 | 作用 |
+|---|---|---|
+| `install.cmd` | 1 KB | 双击入口（GBK 编码） |
+| `install.ps1` | 12 KB | 实际安装逻辑（UTF-8 BOM） |
+| `payload.zip` | 162.8 MB | 程序文件（3173 条目） |
+| `uninstall.cmd` | 1 KB | 卸载脚本 |
+
+**为什么用 cmd 包一层 PowerShell**：
+双击 `.ps1` 在默认策略下会被拦（"禁止运行脚本"）。
+用 `powershell -ExecutionPolicy Bypass -File` 绕过，
+且不用改系统全局策略。
+
+**安装逻辑**（等价于 Inno 的 setup.iss）：
+
+```powershell
+# 1) 选目录：优先 D:\stxdesk，不可写则 %LOCALAPPDATA%\Programs\stxdesk
+# 2) ★ 备份旧 data\config.json
+# 3) 停掉运行中的进程
+# 4) 解压 payload.zip
+# 5) ★ 恢复旧 config.json —— 设备号/PIN 保留
+# 6) 桌面快捷方式 + 开始菜单（3 个）
+# 7) 开机自启（--tray --silent）
+# 8) 防火墙规则（仅管理员时）
+# 9) 注册到「应用和功能」
+# 10) 生成 uninstall.cmd
+```
+
+**关键代码 —— 配置保留**：
+
+```powershell
+$OldConfig = Join-Path $Target "data\config.json"
+if (Test-Path $OldConfig) {
+    $KeepConfig = $true
+    $BackupConfig = Join-Path $env:TEMP "stxdesk-config-backup.json"
+    Copy-Item $OldConfig $BackupConfig -Force
+    Say "检测到已有配置，将保留设备号与访问码"
+}
+# ... 解压 ...
+if ($KeepConfig -and (Test-Path $BackupConfig)) {
+    Copy-Item $BackupConfig $OldConfig -Force
+    Say "✓ 已保留原有设备号与访问码"
+}
+```
+
+**实测验证**（这是最关键的一项）：
+
+```
+升级前: device_id=013202925  pin=062809
+（再次运行 install.cmd）
+升级后: device_id=013202925  pin=062809
+✓ 设备号已保留（升级安全）
+```
+
+### E.8 六个新 bug（安装器相关）
+
+#### Bug 21：payload 打进了开发机的 config.json
+
+**问题**：`payload.zip` 里包含 `data/config.json`，是开发机的
+`device_id=080555765`。用户安装后会用这个号，覆盖他自己生成的。
+
+**修复**（`make_installer.py:build_payload`）：
+
+```python
+EXCLUDE_PREFIX = (
+    "data/config.json",      # ★ 绝不能打包
+    "data/logs/",
+    "__pycache__/",
+)
+EXCLUDE_SUFFIX = (".pyc", ".pyo", ".log")
+...
+if rel.startswith(EXCLUDE_PREFIX) or rel.endswith(EXCLUDE_SUFFIX):
+    skipped += 1
+    continue
+```
+
+同时补入 `data/assets/layout.json`（默认布局模板）：
+
+```python
+layout = BASE / "assets" / "layout.json"
+with zipfile.ZipFile(zp, "a", zipfile.ZIP_DEFLATED) as z:
+    if "data/assets/layout.json" not in z.namelist():
+        z.write(layout, "data/assets/layout.json")
+```
+
+#### Bug 22：配置落点错误，安装器的 data 目录成摆设
+
+**问题**：安装器建了 `C:\stxdesk\data\`，但程序把配置写到
+`%LOCALAPPDATA%\stxdesk\`。安装器的 `data/assets/layout.json` 完全没被用到。
+
+**根因**：`config._data_dir()` 的候选顺序里，`%LOCALAPPDATA%` 在最前，
+而它一定可写，所以永远轮不到 `<exe>/data`。
+
+**修复**（优先级 0）：
+
+```python
+candidates: list[Path] = []
+
+# ★ 优先级 0：安装器约定的位置
+try:
+    exe_dir = Path(sys.executable).resolve().parent
+    installed = exe_dir / "data"
+    if installed.exists():
+        candidates.append(installed)     # 最优先
+except Exception:
+    pass
+
+base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+if base:
+    candidates.append(Path(base) / APP_NAME)
+...
+```
+
+**验证**：安装后配置落在 `C:\stxdesk-v2\data\config.json` ✓
+
+#### Bug 23：`install.cmd` 参数转发失败
+
+**问题**：`cmd /c "install.cmd /SILENT -TargetDir C:\xxx"` 返回 rc=0
+但没安装。
+
+**根因**：原来写的是
+
+```cmd
+set "PS_ARGS=-NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1""
+powershell %PS_ARGS% %*
+```
+
+`%PS_ARGS%` 展开后引号嵌套混乱，`-TargetDir` 被吞掉。
+
+**修复**：不用中间变量，直接展开
+
+```cmd
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" %*
+```
+
+#### Bug 24：PowerShell 快捷方式静默失败
+
+**问题**：`New-Shortcut` 调用后 `0 个快捷方式`，但没报错。
+
+**根因**：`WScript.Shell` 的 `CreateShortcut` 在某些 Session 下会
+静默失败（COM 对象创建成功但 `Save()` 无效）。
+
+**修复**：每步 `try/catch` + 回写验证
+
+```powershell
+function New-Shortcut {
+    param($Path, $TargetPath, $Args, $Desc)
+    $ws = New-Object -ComObject WScript.Shell
+    $sc = $ws.CreateShortcut($Path)
+    $sc.TargetPath = $TargetPath
+    if ($Args -ne "") { $sc.Arguments = $Args }
+    $sc.Description = $Desc
+    $sc.WorkingDirectory = (Split-Path -Parent $TargetPath)
+    $sc.IconLocation = "$TargetPath,0"
+    $sc.Save()
+    return (Test-Path $Path)          # ← 真的检查落盘
+}
+```
+
+#### Bug 25：Inno 的 [Code] 里做文件 IO 导致静默退出
+
+**问题**：`GetDefaultDirName` 里调 `ForceDirectories` / `SaveStringToFile`
+检测可写性，结果整个 Setup 静默退出（rc=0/1，日志都不生成）。
+
+**教训**：`DefaultDirName={code:...}` 的钩子函数**绝不能抛异常**。
+只做纯字符串判断：
+
+```pascal
+function GetDefaultDirName(Param: String): String;
+begin
+  Result := ExpandConstant('{localappdata}\Programs\{#AppName}');
+  if DirExists('D:\') then
+    Result := 'D:\{#AppName}';
+end;
+```
+
+#### Bug 26：`--show-code` 在 windowed exe 下看起来"没反应"
+
+**问题**：双击"查看接入码"快捷方式，什么都没发生。
+
+**根因**：`console=False` 时 `sys.stdout` 是 `None`，`print()` 静默丢弃。
+
+**修复**：
+
+```python
+if sys.stdout is None or not getattr(sys.stdout, "write", None):
+    ctypes.windll.user32.MessageBoxW(
+        0, "设备号：%s\n访问码：%s" % (CFG.device_id, CFG.pin),
+        "stxdesk 接入码", 0x40)
+else:
+    print("设备号：%s" % CFG.device_id)
+    print("访问码：%s" % CFG.pin)
+```
+
+### E.9 重新打包会遇到的坑
+
+改 `config.py` 后**必须重新打包 EXE，再重新生成安装包**，顺序不能反：
+
+```powershell
+cd server-python
+python -m PyInstaller build.spec --noconfirm --clean    # 1) 重打包
+python scripts\make_installer.py --no-exe                # 2) 重做 payload
+```
+
+否则 `payload.zip` 里还是旧的 exe。
+
+### E.10 安装器最终验证清单
+
+| 项 | 结果 |
+|---|---|
+| `install.cmd` 静默安装 | ✅ 3945 文件 |
+| 主程序 `stxdesk-host.exe` | ✅ |
+| `_internal/base_library.zip` | ✅ |
+| `data/assets/layout.json` | ✅ |
+| `data/config.json` 不污染 | ✅（已排除打包） |
+| 桌面快捷方式 | ✅ |
+| 开始菜单 3 个 | ✅ |
+| 开机自启（静默） | ✅ |
+| 卸载注册项 | ✅ |
+| `uninstall.cmd` 生成 | ✅ |
+| **升级保留设备号** | ✅ `013202925` 不变 |
+| 安装后程序启动 | ✅ health 200 |
+| 配置落点正确 | ✅ `<安装目录>\data\` |
+
+### E.11 尚未实现（明确列出）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| APK 截屏/录屏 | ⏳ 接口预留 | 需要 `PixelCopy` + `MediaRecorder`，尚未写 |
+| APK 按住说话 | ⏳ 协议就绪 | `T_TALK` 控制帧已定义，音频轨采集未接 |
+| 局域网无损模式 | ⏳ 参数就绪 | `LAN_LOSSLESS_PROFILE` 已定义，UI 开关未接 |
+| 沉浸式全屏 | ⏳ | 需要 `WindowInsetsController` |
+| 去 Emoji 换 Material Icons | ⏳ | 当前 UI 用了不少 emoji |
+| 主题切换（深/浅/自定义） | ⏳ | 当前强制深色 |
+| 画中画 PiP | ⏳ | 需要 `PictureInPictureParams` |
+| 单文件 `stxdesk-Setup.exe` | ⏳ | 需要 7-Zip SFX；双文件方案已可用 |
+
+---

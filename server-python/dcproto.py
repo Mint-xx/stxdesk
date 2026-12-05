@@ -38,6 +38,7 @@ T_PERF = "perf"
 T_PING = "ping"
 T_PONG = "pong"
 T_TERMINAL = "terminal"
+T_TALK = "talk"
 
 # ---------------------------------------------------------------- mouse.action
 A_MOVE = "move"
@@ -85,6 +86,10 @@ S_AUDIO = "audio"                  # on / off
 S_MIC = "mic"                      # on / off
 S_CLIPBOARD = "clipboard_sync"     # on / off
 S_ORIENTATION = "orientation"      # lock_landscape / auto
+# 局域网无损模式：P2P 直连时拉高码率到 30Mbps+，追求画质而非带宽节省
+S_LAN_LOSSLESS = "lan_lossless"    # on / off
+# 鼠标灵敏度（相对模式下，1.0 = 1:1）
+S_MOUSE_SENSITIVITY = "mouse_sensitivity"   # 0.3 ~ 3.0
 
 # ---------------------------------------------------------------- 坐标模式
 COORD_RATIO = "ratio"              # 0~1 相对坐标（默认，跨分辨率安全）
@@ -341,6 +346,33 @@ def file_op(op: str, **kw) -> dict:
     out = {"type": T_FILE, "op": op}
     out.update(kw)
     return out
+
+
+# ---------------------------------------------------------------- 按住说话
+# 对讲：APK 按住麦克风按钮 → 实时把 PCM 通过音频轨发到 EXE。
+#
+# 控制帧（走 input 通道，告诉被控端开始/停止播放）
+T_TALK = "talk"
+A_TALK_START = "start"
+A_TALK_STOP = "stop"
+
+
+def talk(action: str) -> dict:
+    """按住说话的控制帧。
+
+    音频本身走 WebRTC 音频轨（不是 DataChannel —— 那会抢视频带宽）。
+    这里只传"开始/停止"两个瞬间事件，让被控端知道该不该开扬声器。
+    """
+    return {"type": T_TALK, "action": action}
+
+
+# ---------------------------------------------------------------- 局域网无损
+# 局域网无损模式的参数（P2P 直连时用）
+LAN_LOSSLESS_PROFILE = {
+    "fps": 60,
+    "maxWidth": 0,          # 0 = 原始分辨率，不降采样
+    "bitrateKbps": 32000,   # 32 Mbps
+}
 
 
 # ---------------------------------------------------------------- 摄像机/画质映射

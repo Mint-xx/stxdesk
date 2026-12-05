@@ -50,3 +50,7 @@ build_log*.txt
 .DS_Store
 Thumbs.db
 *.swp
+
+# 安装包产物
+*.zip
+client-android/*.txt
