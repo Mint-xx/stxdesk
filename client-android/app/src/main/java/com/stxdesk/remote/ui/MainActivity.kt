@@ -1,0 +1,462 @@
+package com.stxdesk.remote.ui
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.stxdesk.remote.data.DeviceRecord
+import com.stxdesk.remote.data.DeviceStore
+import com.stxdesk.remote.data.SettingsStore
+import com.stxdesk.remote.data.Target
+import com.stxdesk.remote.scan.ConnectUri
+import com.stxdesk.remote.scan.ScanActivity
+import com.stxdesk.remote.ui.screen.RemoteVideoActivity
+import com.stxdesk.remote.ui.screen.SettingsActivity
+import com.stxdesk.remote.ui.theme.Pal
+import com.stxdesk.remote.ui.theme.StxDeskTheme
+import kotlinx.coroutines.launch
+
+/**
+ * 首页：设备码输入 + 扫码 + 历史 + 快捷入口。
+ *
+ * CrossDesk 的观感来自三件事：
+ *  1. 大号等宽数字输入框（一眼看出是"输码"而不是"登录"）
+ *  2. 底部主功能网格（不是列表）
+ *  3. 深色 + 圆角 + 极少的颜色（只有一个强调蓝）
+ */
+class MainActivity : ComponentActivity() {
+
+    private lateinit var store: SettingsStore
+    private val scanLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            scanned.value = result.data?.getStringExtra("scan_result")
+        }
+    }
+    private val scanned = mutableStateOf<String?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        store = SettingsStore(applicationContext)
+
+        // Android 13+ 需要显式申请通知权限，否则前台服务的通知不显示
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+                .launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        // 系统用 stxdesk:// 拉起时直接带参数
+        runCatching {
+            intent?.data?.toString()?.let { scanned.value = it }
+        }
+
+        setContent {
+            StxDeskTheme {
+                HomeScreen(
+                    store = store,
+                    incomingUri = scanned.value,
+                    onConsumeUri = { scanned.value = null },
+                    onConnect = { target ->
+                        startActivity(RemoteVideoActivity.intent(this, target))
+                    },
+                    onScan = {
+                        scanLauncher.launch(Intent(this, ScanActivity::class.java))
+                    },
+                    onSettings = {
+                        startActivity(Intent(this, SettingsActivity::class.java))
+                    },
+                    onWol = {
+                        startActivity(Intent(this, WakeOnLanActivity::class.java))
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun HomeScreen(
+    store: SettingsStore,
+    incomingUri: String?,
+    onConsumeUri: () -> Unit,
+    onConnect: (Target) -> Unit,
+    onScan: () -> Unit,
+    onSettings: () -> Unit,
+    onWol: () -> Unit,
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var deviceId by remember { mutableStateOf("") }
+    var pin by remember { mutableStateOf("") }
+    var host by remember { mutableStateOf("") }
+    var port by remember { mutableStateOf("443") }
+    var tls by remember { mutableStateOf(true) }
+    var showAdvanced by remember { mutableStateOf(false) }
+    // ★ 用 DeviceStore 而不是 SettingsStore.history：
+    //   前者支持用户备注（"家里台式机"）和持久密码，后者只是裸 id 列表。
+    var devices by remember { mutableStateOf<List<DeviceRecord>>(emptyList()) }
+
+    val deviceStore = remember { DeviceStore.get(ctx.applicationContext) }
+
+    LaunchedEffect(Unit) {
+        val s = store.snapshot()
+        host = s.host
+        deviceId = s.deviceId
+        pin = s.pin
+        port = s.port.toString()
+        tls = s.tls
+        devices = deviceStore.list()
+    }
+
+    // 扫码 / 外部链接带入
+    LaunchedEffect(incomingUri) {
+        val raw = incomingUri ?: return@LaunchedEffect
+        val c = ConnectUri.parse(raw)
+        if (c != null) {
+            deviceId = c.deviceId
+            if (c.pin.isNotBlank()) pin = c.pin
+            if (c.host.isNotBlank()) host = c.host
+            port = c.port.toString()
+            tls = c.tls
+        }
+        onConsumeUri()
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Pal.Root)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 22.dp, vertical = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(13.dp),
+    ) {
+        // ---- 品牌行
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            LogoMark()
+            Spacer(Modifier.width(11.dp))
+            Column(Modifier.weight(1f)) {
+                Text("stxdesk", color = Pal.TextPrimary, fontSize = 21.sp,
+                    fontWeight = FontWeight.Bold)
+                Text("远程控制", color = Pal.TextSecondary, fontSize = 11.sp)
+            }
+            IconButton(onClick = onSettings) {
+                Text("⚙", color = Pal.TextSecondary, fontSize = 19.sp)
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        // ---- 设备码
+        Text("设备号", color = Pal.TextSecondary, fontSize = 12.sp)
+        OutlinedTextField(
+            value = deviceId,
+            onValueChange = { deviceId = it.filter { c -> c.isDigit() }.take(9) },
+            placeholder = { Text("请输入 9 位设备号", color = Color(0xFF4A5568),
+                fontSize = 15.sp) },
+            singleLine = true,
+            textStyle = TextStyle(
+                fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace, letterSpacing = 4.sp,
+                textAlign = TextAlign.Center, color = Pal.TextPrimary,
+            ),
+            shape = RoundedCornerShape(14.dp),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            colors = fieldColors(),
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        Text("访问码", color = Pal.TextSecondary, fontSize = 12.sp)
+        OutlinedTextField(
+            value = pin,
+            onValueChange = { pin = it.filter { c -> c.isDigit() }.take(8) },
+            placeholder = { Text("被控端显示的密码", color = Color(0xFF4A5568),
+                fontSize = 15.sp) },
+            singleLine = true,
+            textStyle = TextStyle(
+                fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace, letterSpacing = 6.sp,
+                textAlign = TextAlign.Center, color = Pal.TextPrimary,
+            ),
+            shape = RoundedCornerShape(14.dp),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.NumberPassword),
+            colors = fieldColors(),
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        // ---- 高级（折叠）
+        Row(
+            modifier = Modifier.fillMaxWidth()
+                .clickable { showAdvanced = !showAdvanced }
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                if (showAdvanced) "▾ 高级设置" else "▸ 高级设置",
+                color = Pal.TextSecondary, fontSize = 12.sp,
+            )
+        }
+        if (showAdvanced) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = host,
+                    onValueChange = { host = it },
+                    label = { Text("信令主机", fontSize = 11.sp) },
+                    placeholder = { Text("xiaoxue1.cc.cd", fontSize = 13.sp) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = fieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = port,
+                        onValueChange = {
+                            port = it.filter { c -> c.isDigit() }.take(5)
+                        },
+                        label = { Text("端口", fontSize = 11.sp) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = fieldColors(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Number),
+                        modifier = Modifier.width(120.dp),
+                    )
+                    Text("TLS", color = Pal.TextSecondary, fontSize = 13.sp)
+                    Switch(checked = tls, onCheckedChange = { tls = it })
+                }
+            }
+        }
+
+        Spacer(Modifier.height(2.dp))
+
+        // ---- 主按钮
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(
+                onClick = {
+                    val t = Target(
+                        host = host.ifBlank { "xiaoxue1.cc.cd" },
+                        port = port.toIntOrNull() ?: 443,
+                        tls = tls,
+                        deviceId = deviceId.trim(),
+                        pin = pin.trim(),
+                    )
+                    scope.launch {
+                        store.saveTarget(t)
+                        deviceStore.touch(t.deviceId, t.host, t.port, t.tls)
+                        devices = deviceStore.list()
+                    }
+                    onConnect(t)
+                },
+                enabled = deviceId.length >= 6 && pin.isNotBlank(),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Pal.Accent,
+                    disabledContainerColor = Pal.CardHi,
+                ),
+                modifier = Modifier.weight(1f).height(52.dp),
+            ) {
+                Text("连接", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Button(
+                onClick = onScan,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Pal.CardHi),
+                modifier = Modifier.width(92.dp).height(52.dp),
+            ) {
+                Text("扫码", fontSize = 14.sp)
+            }
+        }
+
+        // ---- 功能网格
+        Spacer(Modifier.height(8.dp))
+        Text("快捷功能", color = Pal.TextSecondary, fontSize = 12.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            QuickTile("🖥", "极速直连", "同网段秒连", Modifier.weight(1f)) {
+                devices.firstOrNull()?.let { d ->
+                    onConnect(
+                        Target(
+                            host = d.host.ifBlank {
+                                host.ifBlank { "xiaoxue1.cc.cd" }
+                            },
+                            port = d.port,
+                            tls = d.tls,
+                            deviceId = d.deviceId,
+                            pin = d.pin.ifBlank { pin },
+                        )
+                    )
+                }
+            }
+            QuickTile("⚡", "网络唤醒", "叫醒关机电脑", Modifier.weight(1f), onWol)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            QuickTile("📁", "文件传输", "会话内可浏览", Modifier.weight(1f)) {
+                // 文件面板在会话里打开
+            }
+            QuickTile("⚙", "设置", "鼠标 / 画质", Modifier.weight(1f), onSettings)
+        }
+
+        // ---- 最近连接的设备（带用户备注 + 持久密码）
+        if (devices.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Text("我的设备", color = Pal.TextSecondary, fontSize = 12.sp)
+            devices.take(5).forEach { d ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Pal.Card, RoundedCornerShape(12.dp))
+                        .clickable {
+                            onConnect(
+                                Target(
+                                    host = d.host.ifBlank {
+                                        host.ifBlank { "xiaoxue1.cc.cd" }
+                                    },
+                                    port = d.port,
+                                    tls = d.tls,
+                                    deviceId = d.deviceId,
+                                    pin = d.pin.ifBlank { pin },
+                                )
+                            )
+                        }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("🖥", fontSize = 15.sp)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            d.title,
+                            color = Pal.TextPrimary,
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                d.deviceId,
+                                color = Pal.TextSecondary,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            if (d.pin.isNotBlank()) {
+                                Spacer(Modifier.width(6.dp))
+                                Text("已存密码", color = Pal.Ok, fontSize = 9.sp)
+                            }
+                        }
+                    }
+                    Text("连接", color = Pal.Accent, fontSize = 12.sp)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+        Text(
+            "画面走 WebRTC 点对点直连，不经服务器中转",
+            color = Color(0xFF4A5568), fontSize = 10.sp,
+            modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
+        )
+    }
+}
+
+/** 黑底白减号 Logo（与 EXE 图标同一视觉）。 */
+@Composable
+private fun LogoMark(size: Int = 38) {
+    Box(
+        Modifier
+            .size(size.dp)
+            .background(Color.Black, RoundedCornerShape((size / 4).dp)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .size(width = (size * 0.52f).dp, height = (size * 0.085f).dp)
+                .background(Color.White, RoundedCornerShape(2.dp))
+        )
+    }
+}
+
+@Composable
+private fun QuickTile(
+    icon: String, title: String, subtitle: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Column(
+        modifier = modifier
+            .background(Pal.Card, RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Text(icon, fontSize = 18.sp)
+        Text(title, color = Pal.TextPrimary, fontSize = 13.sp,
+            fontWeight = FontWeight.Medium)
+        Text(subtitle, color = Pal.TextSecondary, fontSize = 10.sp)
+    }
+}
+
+@Composable
+fun fieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedTextColor = Pal.TextPrimary,
+    unfocusedTextColor = Pal.TextPrimary,
+    focusedBorderColor = Pal.Accent,
+    unfocusedBorderColor = Pal.Stroke,
+    focusedContainerColor = Color(0xFF161B23),
+    unfocusedContainerColor = Color(0xFF161B23),
+    focusedLabelColor = Pal.Accent,
+    unfocusedLabelColor = Pal.TextSecondary,
+    cursorColor = Pal.Accent,
+)

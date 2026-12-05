@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 纯深色：ToDesk 风格的底 -->
+    <color name="bg_root">#FF0E1116</color>
+    <color name="bg_card">#FF181D26</color>
+    <color name="bg_card_hi">#FF222A36</color>
+    <color name="accent">#FF2F81F7</color>
+    <color name="accent_dim">#FF1F6FEB</color>
+    <color name="text_primary">#FFE6EDF7</color>
+    <color name="text_secondary">#FF8B98AC</color>
+    <color name="ok">#FF3FB950</color>
+    <color name="warn">#FFD29922</color>
+    <color name="err">#FFF85149</color>
+</resources>

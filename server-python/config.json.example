@@ -1,0 +1,22 @@
+{
+  "host": "0.0.0.0",
+  "port": 8443,
+  "device_id": "",
+  "device_name": "",
+  "pin": "",
+  "pin_required": true,
+  "pin_max_fails": 5,
+  "pin_lock_seconds": 60,
+  "stun": [
+    "stun:stun.l.google.com:19302",
+    "stun:stun.cloudflare.com:3478"
+  ],
+  "turn": [],
+  "force_relay": false,
+  "fps": 30,
+  "max_width": 1920,
+  "video_bitrate_kbps": 4000,
+  "prefer_h264": true,
+  "input_enabled": true,
+  "log_level": "INFO"
+}

@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0E1116">
+<title>stxdesk · 极简远程控制</title>
+<style>
+  /* ---------- 设计变量 ---------- */
+  :root{
+    --bg:#0E1116;
+    --card:rgba(24,29,38,.72);
+    --card-solid:#181D26;
+    --stroke:rgba(255,255,255,.08);
+    --text:#E6EDF7;
+    --dim:#8B98AC;
+    --accent:#2F81F7;
+    --accent-2:#1F6FEB;
+    --ok:#3FB950;
+    --radius:22px;
+    --blur:22px;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",
+      "Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased;overflow-x:hidden}
+
+  /* ---------- 极简 Logo：黑底白减号 + 发光 ---------- */
+  .logo{
+    width:76px;height:76px;border-radius:22px;background:#000;
+    display:grid;place-items:center;position:relative;
+    box-shadow:0 0 0 1px rgba(255,255,255,.06),
+               0 24px 70px -20px rgba(47,129,247,.5);
+  }
+  .logo i{
+    display:block;width:38px;height:5px;border-radius:3px;background:#fff;
+    box-shadow:0 0 10px rgba(255,255,255,.85),
+               0 0 26px rgba(255,255,255,.45),
+               0 0 52px rgba(255,255,255,.22);
+  }
+
+  /* ---------- 背景光晕 ---------- */
+  .aurora{position:fixed;inset:0;pointer-events:none;z-index:0;overflow:hidden}
+  .aurora::before,.aurora::after{
+    content:"";position:absolute;border-radius:50%;filter:blur(90px);
+    opacity:.30;
+  }
+  .aurora::before{
+    width:620px;height:620px;left:-180px;top:-260px;
+    background:radial-gradient(circle,#2F81F7 0%,transparent 68%);
+  }
+  .aurora::after{
+    width:560px;height:560px;right:-160px;top:120px;
+    background:radial-gradient(circle,#7B5CFF 0%,transparent 70%);
+    opacity:.18;
+  }
+
+  /* ---------- 布局 ---------- */
+  .wrap{position:relative;z-index:1;max-width:1080px;margin:0 auto;
+    padding:clamp(28px,6vw,72px) clamp(18px,4vw,40px) 80px}
+
+  header{display:flex;align-items:center;gap:18px;margin-bottom:clamp(38px,7vw,74px)}
+  .brand h1{margin:0;font-size:26px;font-weight:700;letter-spacing:-.4px}
+  .brand p{margin:3px 0 0;font-size:13px;color:var(--dim)}
+
+  .hero{max-width:660px;margin-bottom:clamp(40px,7vw,64px)}
+  .hero h2{
+    margin:0 0 16px;font-size:clamp(30px,5.6vw,50px);line-height:1.12;
+    font-weight:740;letter-spacing:-1.2px;
+  }
+  .hero h2 em{
+    font-style:normal;
+    background:linear-gradient(100deg,#2F81F7,#8FB8FF 55%,#C7D9FF);
+    -webkit-background-clip:text;background-clip:text;color:transparent;
+  }
+  .hero p{margin:0;font-size:clamp(14px,2.2vw,16px);line-height:1.72;color:var(--dim)}
+
+  /* ---------- 下载卡 ---------- */
+  .grid{display:grid;gap:18px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+
+  .dl{
+    position:relative;padding:26px;border-radius:var(--radius);
+    background:var(--card);border:1px solid var(--stroke);
+    -webkit-backdrop-filter:blur(var(--blur)) saturate(160%);
+    backdrop-filter:blur(var(--blur)) saturate(160%);
+    transition:transform .28s cubic-bezier(.22,1,.36,1),
+               border-color .28s,box-shadow .28s;
+    overflow:hidden;
+  }
+  .dl::after{
+    content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;
+    background:linear-gradient(160deg,rgba(255,255,255,.055),transparent 42%);
+  }
+  .dl:hover{transform:translateY(-3px);border-color:rgba(47,129,247,.45);
+    box-shadow:0 26px 60px -28px rgba(47,129,247,.55)}
+
+  .dl .top{display:flex;align-items:center;gap:13px;margin-bottom:18px}
+  .glyph{
+    width:44px;height:44px;border-radius:13px;flex:0 0 auto;
+    display:grid;place-items:center;font-size:20px;
+    background:rgba(255,255,255,.05);border:1px solid var(--stroke);
+  }
+  .dl h3{margin:0;font-size:17px;font-weight:650}
+  .dl .sub{margin:3px 0 0;font-size:12px;color:var(--dim)}
+
+  .meta{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0 20px}
+  .chip{
+    font-size:11px;padding:5px 10px;border-radius:999px;
+    background:rgba(255,255,255,.045);border:1px solid var(--stroke);
+    color:var(--dim);
+  }
+  .chip.ok{color:var(--ok);border-color:rgba(63,185,80,.28);
+    background:rgba(63,185,80,.08)}
+
+  .btn{
+    display:flex;align-items:center;justify-content:center;gap:9px;
+    width:100%;padding:15px;border-radius:15px;border:none;
+    font-size:15px;font-weight:640;color:#fff;cursor:pointer;
+    background:linear-gradient(180deg,var(--accent),var(--accent-2));
+    box-shadow:0 14px 30px -14px rgba(47,129,247,.9);
+    transition:filter .2s,transform .12s;text-decoration:none;
+  }
+  .btn:hover{filter:brightness(1.08)}
+  .btn:active{transform:scale(.985)}
+  .btn.ghost{
+    background:rgba(255,255,255,.055);border:1px solid var(--stroke);
+    box-shadow:none;color:var(--text);font-weight:560;
+  }
+  .btn.ghost:hover{background:rgba(255,255,255,.09)}
+
+  /* ---------- 特性 ---------- */
+  .feat{margin-top:clamp(52px,8vw,84px)}
+  .feat h4{
+    margin:0 0 22px;font-size:13px;font-weight:600;color:var(--dim);
+    letter-spacing:.7px;text-transform:uppercase;
+  }
+  .fgrid{display:grid;gap:14px;
+    grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
+  .f{
+    padding:19px;border-radius:17px;background:rgba(24,29,38,.5);
+    border:1px solid var(--stroke);
+  }
+  .f b{display:block;font-size:14px;font-weight:620;margin-bottom:6px}
+  .f span{font-size:12.5px;line-height:1.62;color:var(--dim)}
+
+  /* ---------- 步骤 ---------- */
+  .steps{margin-top:clamp(48px,7vw,72px)}
+  .step{
+    display:flex;gap:16px;padding:17px 0;
+    border-top:1px solid var(--stroke);
+  }
+  .step:last-child{border-bottom:1px solid var(--stroke)}
+  .num{
+    flex:0 0 auto;width:26px;height:26px;border-radius:9px;
+    display:grid;place-items:center;font-size:12px;font-weight:640;
+    background:rgba(47,129,247,.14);color:#8FB8FF;
+    border:1px solid rgba(47,129,247,.24);
+  }
+  .step div:last-child b{display:block;font-size:14px;margin-bottom:4px}
+  .step div:last-child span{font-size:12.5px;color:var(--dim);line-height:1.6}
+
+  footer{
+    margin-top:clamp(56px,9vw,96px);padding-top:26px;
+    border-top:1px solid var(--stroke);
+    font-size:12px;color:var(--dim);
+    display:flex;justify-content:space-between;gap:14px;flex-wrap:wrap;
+  }
+  footer a{color:var(--dim);text-decoration:none}
+  footer a:hover{color:var(--text)}
+
+  /* ---------- 小屏 ---------- */
+  @media(max-width:560px){
+    .logo{width:60px;height:60px;border-radius:17px}
+    .logo i{width:30px;height:4px}
+    .brand h1{font-size:22px}
+    .dl{padding:22px}
+  }
+  /* 减少动态偏好 */
+  @media(prefers-reduced-motion:reduce){
+    *{transition:none!important;animation:none!important}
+  }
+</style>
+</head>
+<body>
+<div class="aurora"></div>
+
+<div class="wrap">
+
+  <header>
+    <div class="logo"><i></i></div>
+    <div class="brand">
+      <h1>stxdesk</h1>
+      <p>极简远程控制 · P2P 直连</p>
+    </div>
+  </header>
+
+  <section class="hero">
+    <h2>把桌面<em>带去任何地方</em></h2>
+    <p>
+      画面走 WebRTC 点对点直连，不经服务器中转 —— 你的屏幕内容、
+      键盘输入、剪贴板都不会落在任何第三方机器上。
+      信令复用 Cloudflare Tunnel，穿透 NAT，开箱即用。
+    </p>
+  </section>
+
+  <!-- ============ 下载 ============ -->
+  <section class="grid">
+
+    <!-- EXE -->
+    <div class="dl">
+      <div class="top">
+        <div class="glyph">🖥</div>
+        <div>
+          <h3>Windows 被控端</h3>
+          <p class="sub">被控方安装 · 双击即用，无需 Python</p>
+        </div>
+      </div>
+      <div class="meta">
+        <span class="chip">Windows 10 / 11 · 64 位</span>
+        <span class="chip" id="exe-size">约 90 MB</span>
+        <span class="chip ok">免安装绿色版</span>
+      </div>
+      <a class="btn" href="./download/stxdesk-host.exe" download>
+        ↓ 下载 EXE
+      </a>
+    </div>
+
+    <!-- APK -->
+    <div class="dl">
+      <div class="top">
+        <div class="glyph">📱</div>
+        <div>
+          <h3>Android 控制端</h3>
+          <p class="sub">控制方安装 · 扫码或输设备号直连</p>
+        </div>
+      </div>
+      <div class="meta">
+        <span class="chip">Android 7.0+</span>
+        <span class="chip" id="apk-size">约 43 MB</span>
+        <span class="chip ok" id="apk-ver">v0.1.0</span>
+      </div>
+      <a class="btn" href="./download/stxdesk.apk" download>
+        ↓ 下载 APK
+      </a>
+    </div>
+
+  </section>
+
+  <!-- ============ 特性 ============ -->
+  <section class="feat">
+    <h4>核心能力</h4>
+    <div class="fgrid">
+      <div class="f">
+        <b>P2P 直连</b>
+        <span>WebRTC 打洞，同网段自动走内网直连（极速直连），跨网段走 STUN/TURN 兜底。</span>
+      </div>
+      <div class="f">
+        <b>H.264 硬解</b>
+        <span>Android MediaCodec 硬件解码，1080p 60fps 不烫手、不掉帧。</span>
+      </div>
+      <div class="f">
+        <b>黑屏防窥</b>
+        <span>一键熄灭被控端显示器，画面照常推送。本机按键鼠标可同时锁定。</span>
+      </div>
+      <div class="f">
+        <b>剪贴板双向</b>
+        <span>手机复制自动同步到电脑，电脑复制自动同步到手机，无需按钮。</span>
+      </div>
+      <div class="f">
+        <b>文件传输</b>
+        <span>浏览远端硬盘目录，上传下载带实时进度，走独立 bulk 通道不抢视频带宽。</span>
+      </div>
+      <div class="f">
+        <b>多屏切换</b>
+        <span>自动枚举所有显示器，随时切换推流目标，坐标自动换算不跑偏。</span>
+      </div>
+      <div class="f">
+        <b>网络唤醒</b>
+        <span>电脑关机后，手机在同一局域网内可直接发送魔术包叫醒。</span>
+      </div>
+      <div class="f">
+        <b>自定义遥控器</b>
+        <span>被控端下发 layout.json 动态生成悬浮按键面板，改完立即生效不用重装。</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 步骤 ============ -->
+  <section class="steps">
+    <h4 class="feat" style="margin:0 0 18px;font-size:13px;color:var(--dim);
+        font-weight:600;letter-spacing:.7px;text-transform:uppercase">
+      三步开始
+    </h4>
+
+    <div class="step">
+      <div class="num">1</div>
+      <div>
+        <b>在被控电脑上运行 EXE</b>
+        <span>首次运行会生成 9 位设备号和 6 位访问码，同时显示二维码。</span>
+      </div>
+    </div>
+    <div class="step">
+      <div class="num">2</div>
+      <div>
+        <b>手机安装 APK</b>
+        <span>若提示「未知来源」，在系统设置里允许本次安装即可。</span>
+      </div>
+    </div>
+    <div class="step">
+      <div class="num">3</div>
+      <div>
+        <b>扫码或输设备号连接</b>
+        <span>同一局域网会自动走内网直连，延迟通常低于 20ms。</span>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span>stxdesk · 自建远程控制</span>
+    <span>
+      <a href="./docs/privacy.html">隐私说明</a> ·
+      <a href="./docs/faq.html">常见问题</a>
+    </span>
+  </footer>
+</div>
+
+<script>
+/* 从目录读真实文件大小（部署到静态站时可用；本地打开会失败，静默忽略） */
+(async () => {
+  const probe = async (url, el) => {
+    try {
+      const r = await fetch(url, {method: 'HEAD'});
+      if (!r.ok) return;
+      const n = Number(r.headers.get('content-length'));
+      if (!n) return;
+      const mb = n / 1024 / 1024;
+      const node = document.getElementById(el);
+      if (node) node.textContent = mb >= 1
+        ? mb.toFixed(1) + ' MB'
+        : (n / 1024).toFixed(0) + ' KB';
+    } catch (_) { /* 本地文件协议下正常失败 */ }
+  };
+  probe('./download/stxdesk-host.exe', 'exe-size');
+  probe('./download/stxdesk.apk', 'apk-size');
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "name": "default",
+  "screen": {
+    "w": 1920,
+    "h": 1080
+  },
+  "coord": "ratio",
+  "panel": {
+    "anchor": "bottom",
+    "widthPct": 100,
+    "heightPct": 26,
+    "opacity": 0.92,
+    "radiusDp": 20,
+    "collapsible": true,
+    "dragHandle": true
+  },
+  "grid": {
+    "columns": 3,
+    "rowHeightPct": 25,
+    "gapDp": 8
+  },
+  "buttons": [
+    {
+      "id": "win_d",
+      "label": "显桌面",
+      "icon": "desktop",
+      "type": "combo",
+      "keys": [
+        "win",
+        "d"
+      ],
+      "color": "#2A3140"
+    },
+    {
+      "id": "up",
+      "label": "↑",
+      "icon": "arrow_up",
+      "type": "key",
+      "key": "up",
+      "color": "#2A3140"
+    },
+    {
+      "id": "left",
+      "label": "←",
+      "icon": "arrow_left",
+      "type": "key",
+      "key": "left",
+      "color": "#2A3140"
+    },
+    {
+      "id": "right",
+      "label": "→",
+      "icon": "arrow_right",
+      "type": "key",
+      "key": "right",
+      "color": "#2A3140"
+    },
+    {
+      "id": "down",
+      "label": "↓",
+      "icon": "arrow_down",
+      "type": "key",
+      "key": "down",
+      "color": "#2A3140"
+    },
+    {
+      "id": "enter",
+      "label": "回车",
+      "icon": "enter",
+      "type": "key",
+      "key": "enter",
+      "color": "#2A3140"
+    },
+    {
+      "id": "esc",
+      "label": "Esc",
+      "icon": "esc",
+      "type": "key",
+      "key": "esc",
+      "color": "#2A3140"
+    },
+    {
+      "id": "alt_tab",
+      "label": "切窗口",
+      "icon": "switch",
+      "type": "combo",
+      "keys": [
+        "alt",
+        "tab"
+      ],
+      "color": "#2A3140"
+    },
+    {
+      "id": "kb",
+      "label": "键盘",
+      "icon": "keyboard",
+      "type": "action",
+      "action": "show_keyboard",
+      "color": "#1F6FEB"
+    }
+  ]
+}

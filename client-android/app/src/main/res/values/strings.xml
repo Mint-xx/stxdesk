@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">stxdesk</string>
+    <string name="hint_device_id">设备号（9 位数字）</string>
+    <string name="hint_pin">访问码</string>
+    <string name="action_connect">连接</string>
+    <string name="state_idle">未连接</string>
+    <string name="state_connecting">连接中…</string>
+    <string name="state_connected">已连接</string>
+    <string name="state_failed">连接失败</string>
+</resources>

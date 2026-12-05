@@ -1,0 +1,1018 @@
+# -*- coding: utf-8 -*-
+"""PyQt5 主界面（深色圆角卡片 + 二维码 + 状态监控）。
+
+线程模型
+--------
+Qt 主线程跑 GUI；asyncio 事件循环（WebRTC + 信令）跑在一条**独立后台线程**
+里，用 `asyncio.run_coroutine_threadsafe` 单向调用。
+
+为什么不在 Qt 主线程跑 asyncio：
+  aiortc 的 `recv()` 会 `await asyncio.sleep()`，Qt 的 event loop 不认，
+  两者混跑必然有一方饿死。分开最干净。
+
+为什么不在 asyncio 线程直接改 Qt 控件：
+  Qt 控件只能在主线程操作。所有 UI 更新都走 `QMetaObject.invokeMethod`
+  或 pyqtSignal（跨线程安全）。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import time
+import typing as t
+from pathlib import Path
+
+from PyQt5.QtCore import (QObject, QPoint, QRect, QSize, Qt, QTimer, pyqtSignal)
+from PyQt5.QtGui import (QColor, QFont, QFontDatabase, QGuiApplication, QIcon,
+                         QPainter, QPainterPath, QPixmap)
+from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QFrame,
+                             QGraphicsDropShadowEffect, QHBoxLayout, QLabel,
+                             QMainWindow, QMenu, QMessageBox, QPushButton,
+                             QScrollArea, QSizePolicy, QSlider, QSpacerItem,
+                             QSystemTrayIcon, QVBoxLayout, QWidget)
+
+log = logging.getLogger("ui")
+
+# ---------------------------------------------------------------- 配色
+C_BG = "#0E1116"
+C_CARD = "#181D26"
+C_CARD_HI = "#222A36"
+C_STROKE = "#2A3140"
+C_TEXT = "#E6EDF7"
+C_DIM = "#8B98AC"
+C_ACCENT = "#2F81F7"
+C_OK = "#3FB950"
+C_WARN = "#D29922"
+C_ERR = "#F85149"
+
+ASSETS = Path(__file__).resolve().parent / "assets"
+
+
+def _icon_path() -> str:
+    for name in ("icon.ico", "icon.png"):
+        p = ASSETS / name
+        if p.exists():
+            return str(p)
+    return ""
+
+
+# ---------------------------------------------------------------- 小工具
+class Card(QFrame):
+    """圆角深色卡片。"""
+
+    def __init__(self, parent=None, padding: int = 18, radius: int = 16):
+        super().__init__(parent)
+        self.setObjectName("card")
+        self.setStyleSheet(
+            "QFrame#card{background:%s;border:1px solid %s;"
+            "border-radius:%dpx;}" % (C_CARD, C_STROKE, radius))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(padding, padding, padding, padding)
+        lay.setSpacing(10)
+        self._lay = lay
+
+    def add(self, w: QWidget):
+        self._lay.addWidget(w)
+        return w
+
+    def add_layout(self, l):
+        self._lay.addLayout(l)
+
+
+class Dot(QLabel):
+    def __init__(self, color=C_DIM, size: int = 9, parent=None):
+        super().__init__(parent)
+        self._color = color
+        self._size = size
+        self.setFixedSize(size, size)
+
+    def set_color(self, color: str):
+        if color != self._color:
+            self._color = color
+            self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setBrush(QColor(self._color))
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(0, 0, self._size, self._size)
+
+
+class MonoLabel(QLabel):
+    """等宽大字号，用于设备号 / PIN。"""
+
+    def __init__(self, text="", size=26, color=C_TEXT, parent=None):
+        super().__init__(text, parent)
+        f = QFont("Consolas")
+        f.setPixelSize(size)
+        f.setBold(True)
+        f.setLetterSpacing(QFont.AbsoluteSpacing, 4)
+        self.setFont(f)
+        self.setStyleSheet("color:%s;background:transparent;" % color)
+        self.setTextInteractionFlags(Qt.TextSelectableByMouse)
+
+
+class Metric(QWidget):
+    """竖排的「标签 / 数值」。"""
+
+    def __init__(self, label: str, value: str = "-", parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(1)
+        self._l = QLabel(label)
+        self._l.setStyleSheet("color:%s;font-size:10px;" % C_DIM)
+        self._v = QLabel(value)
+        self._v.setStyleSheet("color:%s;font-size:13px;font-weight:600;" % C_TEXT)
+        lay.addWidget(self._l)
+        lay.addWidget(self._v)
+
+    def set_value(self, v: str):
+        if self._v.text() != v:
+            self._v.setText(v)
+
+
+# ---------------------------------------------------------------- 主窗口
+class MainWindow(QMainWindow):
+    # ---- 跨线程信号（asyncio 线程 → Qt 主线程）
+    sig_state = pyqtSignal(str, str)        # (state, detail)
+    sig_stats = pyqtSignal(dict)
+    sig_toast = pyqtSignal(str, str)        # (level, message)
+    sig_diag = pyqtSignal(dict)
+    sig_qr = pyqtSignal(str)                # 连接串
+
+    def __init__(self, host=None):
+        super().__init__()
+        self.host = host                    # WebRtcHost（可能还没起）
+        self._tray = None
+        self.lifecycle = None               # WindowLifecycle，由 app.py 注入
+        self._qr_pixmap: t.Optional[QPixmap] = None
+        self._last_stats: dict = {}
+        self._connected = False
+        self._uptime0 = time.time()
+
+        self.setWindowTitle("stxdesk")
+        self.setMinimumSize(880, 620)
+        self.resize(920, 660)
+        ic = _icon_path()
+        if ic:
+            self.setWindowIcon(QIcon(ic))
+        self.setStyleSheet(self._qss())
+
+        self._build()
+        self._wire()
+
+        # 1s 刷新一次运行时长 / 状态
+        self._tick = QTimer(self)
+        self._tick.timeout.connect(self._on_tick)
+        self._tick.start(1000)
+
+        self.refresh_identity()
+
+    # ------------------------------------------------------------ 样式
+    def _qss(self) -> str:
+        return f"""
+        QMainWindow, QWidget#root {{ background:{C_BG}; }}
+        QLabel {{ color:{C_TEXT}; }}
+        QPushButton {{
+            background:{C_CARD_HI}; color:{C_TEXT}; border:1px solid {C_STROKE};
+            border-radius:10px; padding:9px 16px; font-size:13px;
+        }}
+        QPushButton:hover {{ background:#2C3541; }}
+        QPushButton:pressed {{ background:#252D38; }}
+        QPushButton#primary {{
+            background:{C_ACCENT}; border:none; font-weight:600;
+        }}
+        QPushButton#primary:hover {{ background:#3B8CF8; }}
+        QPushButton#danger {{ background:#3A1D1D; border-color:#5A2A2A;
+            color:{C_ERR}; }}
+        QComboBox {{
+            background:{C_CARD_HI}; color:{C_TEXT}; border:1px solid {C_STROKE};
+            border-radius:8px; padding:6px 10px; font-size:13px;
+        }}
+        QComboBox::drop-down {{ border:none; width:20px; }}
+        QComboBox QAbstractItemView {{
+            background:{C_CARD_HI}; color:{C_TEXT};
+            selection-background-color:{C_ACCENT}; border:1px solid {C_STROKE};
+        }}
+        QCheckBox {{ color:{C_TEXT}; font-size:13px; spacing:8px; }}
+        QCheckBox::indicator {{ width:16px; height:16px; border-radius:4px;
+            border:1px solid {C_STROKE}; background:{C_CARD_HI}; }}
+        QCheckBox::indicator:checked {{ background:{C_ACCENT};
+            border-color:{C_ACCENT}; }}
+        QSlider::groove:horizontal {{ height:4px; background:{C_STROKE};
+            border-radius:2px; }}
+        QSlider::handle:horizontal {{ background:{C_ACCENT}; width:14px;
+            height:14px; margin:-5px 0; border-radius:7px; }}
+        QScrollArea {{ border:none; background:transparent; }}
+        QScrollBar:vertical {{ background:transparent; width:8px; }}
+        QScrollBar::handle:vertical {{ background:{C_STROKE}; border-radius:4px;
+            min-height:24px; }}
+        QScrollBar::add-line, QScrollBar::sub-line {{ height:0; }}
+        """
+
+    # ------------------------------------------------------------ 布局
+    def _build(self):
+        root = QWidget()
+        root.setObjectName("root")
+        self.setCentralWidget(root)
+
+        outer = QHBoxLayout(root)
+        outer.setContentsMargins(22, 22, 22, 22)
+        outer.setSpacing(18)
+
+        # ---------- 左列：身份 + 二维码
+        left = QVBoxLayout()
+        left.setSpacing(16)
+
+        # 标题行
+        title_row = QHBoxLayout()
+        logo = QLabel()
+        logo.setFixedSize(34, 34)
+        cnv = QPixmap(str(ASSETS / "icon.png")) if (ASSETS / "icon.png").exists() else QPixmap()
+        if not cnv.isNull():
+            logo.setPixmap(cnv.scaled(34, 34, Qt.KeepAspectRatio,
+                                      Qt.SmoothTransformation))
+        title_row.addWidget(logo)
+        tcol = QVBoxLayout()
+        tcol.setSpacing(0)
+        t1 = QLabel("stxdesk")
+        t1.setStyleSheet("font-size:19px;font-weight:700;")
+        t2 = QLabel("远程控制 · 被控端")
+        t2.setStyleSheet("color:%s;font-size:11px;" % C_DIM)
+        tcol.addWidget(t1)
+        tcol.addWidget(t2)
+        title_row.addLayout(tcol)
+        title_row.addStretch(1)
+        self.state_dot = Dot(C_DIM, 10)
+        self.state_label = QLabel("未连接")
+        self.state_label.setStyleSheet("color:%s;font-size:12px;" % C_DIM)
+        title_row.addWidget(self.state_dot)
+        title_row.addWidget(self.state_label)
+        left.addLayout(title_row)
+
+        # 设备号 / PIN 卡片
+        idcard = Card()
+        lbl1 = QLabel("设备号")
+        lbl1.setStyleSheet("color:%s;font-size:11px;" % C_DIM)
+        idcard.add(lbl1)
+        self.lbl_device = MonoLabel("--- --- ---", 25)
+        idcard.add(self.lbl_device)
+
+        pin_row = QHBoxLayout()
+        pcol = QVBoxLayout()
+        pcol.setSpacing(2)
+        lbl2 = QLabel("临时密码")
+        lbl2.setStyleSheet("color:%s;font-size:11px;" % C_DIM)
+        pcol.addWidget(lbl2)
+        self.lbl_pin = MonoLabel("------", 22, C_ACCENT)
+        pcol.addWidget(self.lbl_pin)
+        pin_row.addLayout(pcol)
+        pin_row.addStretch(1)
+        self.btn_new_pin = QPushButton("换一个")
+        self.btn_new_pin.setFixedWidth(84)
+        pin_row.addWidget(self.btn_new_pin)
+        idcard.add_layout(pin_row)
+        left.addWidget(idcard)
+
+        # 二维码卡片
+        qcard = Card()
+        qh = QHBoxLayout()
+        qh.setSpacing(14)
+        self.qr_label = QLabel("生成中…")
+        self.qr_label.setFixedSize(132, 132)
+        self.qr_label.setAlignment(Qt.AlignCenter)
+        self.qr_label.setStyleSheet(
+            "background:#0B0E12;border-radius:12px;color:%s;font-size:11px;"
+            % C_DIM)
+        qh.addWidget(self.qr_label)
+        qt = QVBoxLayout()
+        qt.setSpacing(6)
+        q1 = QLabel("手机扫码直连")
+        q1.setStyleSheet("font-size:13px;font-weight:600;")
+        q2 = QLabel("用 stxdesk App 扫一下即可\n自动填入设备号与密码")
+        q2.setStyleSheet("color:%s;font-size:11px;" % C_DIM)
+        q2.setWordWrap(True)
+        qt.addWidget(q1)
+        qt.addWidget(q2)
+        qt.addStretch(1)
+        qh.addLayout(qt, 1)
+        qcard.add_layout(qh)
+        left.addWidget(qcard)
+
+        # 连接信息
+        ccard = Card(padding=15)
+        self.lbl_endpoint = QLabel("-")
+        self.lbl_endpoint.setStyleSheet("color:%s;font-size:12px;" % C_DIM)
+        self.lbl_endpoint.setWordWrap(True)
+        self.lbl_endpoint.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        ccard.add(self.lbl_endpoint)
+        left.addWidget(ccard)
+        left.addStretch(1)
+
+        outer.addLayout(left, 0)
+
+        # ---------- 右列：状态 + 设置 + 自检
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_inner = QWidget()
+        right_inner.setStyleSheet("background:transparent;")
+        right = QVBoxLayout(right_inner)
+        right.setContentsMargins(0, 0, 8, 0)
+        right.setSpacing(16)
+
+        # 实时状态
+        scard = Card()
+        st = QLabel("实时状态")
+        st.setStyleSheet("font-size:13px;font-weight:600;")
+        scard.add(st)
+        mrow = QHBoxLayout()
+        mrow.setSpacing(24)
+        self.m_bitrate = Metric("码率", "- kbps")
+        self.m_rtt = Metric("延迟", "- ms")
+        self.m_fps = Metric("帧率", "- fps")
+        self.m_res = Metric("画面", "-")
+        self.m_codec = Metric("编码", "-")
+        for m in (self.m_bitrate, self.m_rtt, self.m_fps, self.m_res,
+                  self.m_codec):
+            mrow.addWidget(m)
+        mrow.addStretch(1)
+        scard.add_layout(mrow)
+        self.lbl_peer = QLabel("等待控制端接入…")
+        self.lbl_peer.setStyleSheet("color:%s;font-size:11px;" % C_DIM)
+        scard.add(self.lbl_peer)
+        right.addWidget(scard)
+
+        # 画面设置
+        vcard = Card()
+        vt = QLabel("画面与性能")
+        vt.setStyleSheet("font-size:13px;font-weight:600;")
+        vcard.add(vt)
+
+        row_fps = QHBoxLayout()
+        row_fps.addWidget(QLabel("帧率上限"))
+        self.cmb_fps = QComboBox()
+        for f in ("30", "60", "120"):
+            self.cmb_fps.addItem("%s fps" % f, int(f))
+        self.cmb_fps.setCurrentIndex(0)
+        row_fps.addWidget(self.cmb_fps)
+        row_fps.addStretch(1)
+        row_fps.addWidget(QLabel("最大宽度"))
+        self.cmb_width = QComboBox()
+        for w in (1280, 1600, 1920, 2560, 0):
+            self.cmb_width.addItem("原始" if w == 0 else "%d px" % w, w)
+        self.cmb_width.setCurrentIndex(2)
+        row_fps.addWidget(self.cmb_width)
+        vcard.add_layout(row_fps)
+
+        row_br = QHBoxLayout()
+        row_br.addWidget(QLabel("码率"))
+        self.sld_bitrate = QSlider(Qt.Horizontal)
+        self.sld_bitrate.setRange(1000, 20000)
+        self.sld_bitrate.setSingleStep(500)
+        self.sld_bitrate.setValue(8000)
+        row_br.addWidget(self.sld_bitrate, 1)
+        self.lbl_bitrate = QLabel("8.0 Mbps")
+        self.lbl_bitrate.setStyleSheet("color:%s;font-size:12px;" % C_DIM)
+        self.lbl_bitrate.setFixedWidth(84)
+        row_br.addWidget(self.lbl_bitrate)
+        vcard.add_layout(row_br)
+
+        self.chk_clip = QCheckBox("剪贴板双向同步")
+        self.chk_clip.setChecked(True)
+        vcard.add(self.chk_clip)
+        self.chk_audio = QCheckBox("传输电脑声音")
+        vcard.add(self.chk_audio)
+        right.addWidget(vcard)
+
+        # 显示器
+        mcard = Card()
+        mt = QLabel("显示器")
+        mt.setStyleSheet("font-size:13px;font-weight:600;")
+        mcard.add(mt)
+        mrow2 = QHBoxLayout()
+        self.cmb_monitor = QComboBox()
+        self.cmb_monitor.addItem("主显示器", 0)
+        mrow2.addWidget(self.cmb_monitor, 1)
+        self.btn_refresh_mon = QPushButton("刷新")
+        self.btn_refresh_mon.setFixedWidth(72)
+        mrow2.addWidget(self.btn_refresh_mon)
+        mcard.add_layout(mrow2)
+        right.addWidget(mcard)
+
+        # 行为与编码
+        bcard = Card()
+        bt = QLabel("行为与编码")
+        bt.setStyleSheet("font-size:13px;font-weight:600;")
+        bcard.add(bt)
+
+        row_close = QHBoxLayout()
+        row_close.addWidget(QLabel("关闭主窗口时"))
+        self.cmb_close = QComboBox()
+        from window_lifecycle import close_behavior_options
+        for value, label in close_behavior_options():
+            self.cmb_close.addItem(label, value)
+        row_close.addWidget(self.cmb_close, 1)
+        bcard.add_layout(row_close)
+
+        row_enc = QHBoxLayout()
+        row_enc.addWidget(QLabel("编码器"))
+        self.cmb_encoder = QComboBox()
+        import encoder as _enc
+        for m in _enc.describe()["modes"]:
+            self.cmb_encoder.addItem(m["label"], m["value"])
+        row_enc.addWidget(self.cmb_encoder, 1)
+        bcard.add_layout(row_enc)
+        self.lbl_encoder = QLabel(_enc.status_text())
+        self.lbl_encoder.setStyleSheet("color:%s;font-size:10px;" % C_DIM)
+        self.lbl_encoder.setWordWrap(True)
+        bcard.add(self.lbl_encoder)
+
+        right.addWidget(bcard)
+
+        # 自检
+        dcard = Card()
+        dh = QHBoxLayout()
+        dt = QLabel("运行自检")
+        dt.setStyleSheet("font-size:13px;font-weight:600;")
+        dh.addWidget(dt)
+        dh.addStretch(1)
+        self.btn_diag = QPushButton("开始检查")
+        self.btn_diag.setObjectName("primary")
+        dh.addWidget(self.btn_diag)
+        self.btn_fix = QPushButton("一键修复")
+        dh.addWidget(self.btn_fix)
+        dcard.add_layout(dh)
+        self.diag_box = QVBoxLayout()
+        self.diag_box.setSpacing(6)
+        dcard.add_layout(self.diag_box)
+        self.lbl_diag_hint = QLabel("检查端口 / 输入引擎 / 抓屏 / 剪贴板 / 自启 / 防火墙")
+        self.lbl_diag_hint.setStyleSheet("color:%s;font-size:11px;" % C_DIM)
+        dcard.add(self.lbl_diag_hint)
+        right.addWidget(dcard)
+
+        # 关于
+        acard = Card(padding=14)
+        from config import VERSION
+        self.lbl_about = QLabel(
+            "stxdesk v%s   ·   P2P 直连，画面不经服务器" % VERSION)
+        self.lbl_about.setStyleSheet("color:%s;font-size:11px;" % C_DIM)
+        acard.add(self.lbl_about)
+        right.addWidget(acard)
+
+        right.addStretch(1)
+        right_scroll.setWidget(right_inner)
+        outer.addWidget(right_scroll, 1)
+
+    # ------------------------------------------------------------ 接线
+    def _wire(self):
+        self.btn_new_pin.clicked.connect(self._rotate_pin)
+        self.btn_refresh_mon.clicked.connect(self.refresh_monitors)
+        self.btn_diag.clicked.connect(self._run_diag)
+        self.btn_fix.clicked.connect(self._run_fix)
+        self.cmb_fps.currentIndexChanged.connect(self._push_quality)
+        self.cmb_width.currentIndexChanged.connect(self._push_quality)
+        self.sld_bitrate.valueChanged.connect(self._on_bitrate_slide)
+        self.sld_bitrate.sliderReleased.connect(self._push_quality)
+        self.chk_clip.toggled.connect(self._toggle_clipboard)
+        self.chk_audio.toggled.connect(self._toggle_audio)
+        self.cmb_monitor.currentIndexChanged.connect(self._switch_monitor)
+        self.cmb_close.currentIndexChanged.connect(self._on_close_behavior)
+        self.cmb_encoder.currentIndexChanged.connect(self._on_encoder_mode)
+
+        self.sig_state.connect(self._on_state)
+        self.sig_stats.connect(self._on_stats)
+        self.sig_toast.connect(self._on_toast)
+        self.sig_diag.connect(self._on_diag)
+        self.sig_qr.connect(self._on_qr)
+
+        # ---- 用配置里的当前值初始化两个新增下拉框
+        #   ★ 必须 blockSignals，否则 addItem/setCurrentIndex 会触发
+        #     currentIndexChanged，在初始化阶段就把配置写一遍
+        from config import CFG as _cfg
+        self.cmb_close.blockSignals(True)
+        cur_close = str(_cfg.get("close_behavior") or "tray")
+        for i in range(self.cmb_close.count()):
+            if self.cmb_close.itemData(i) == cur_close:
+                self.cmb_close.setCurrentIndex(i)
+                break
+        self.cmb_close.blockSignals(False)
+
+        self.cmb_encoder.blockSignals(True)
+        cur_enc = str(_cfg.get("encoder_mode") or "auto")
+        for i in range(self.cmb_encoder.count()):
+            if self.cmb_encoder.itemData(i) == cur_enc:
+                self.cmb_encoder.setCurrentIndex(i)
+                break
+        self.cmb_encoder.blockSignals(False)
+
+        # 首个 QR 生成
+        QTimer.singleShot(200, self.refresh_identity)
+        # 编码器探测放后台（ffmpeg -encoders 要 1~2 秒，不能卡界面）
+        QTimer.singleShot(600, self._probe_encoder_async)
+
+    # ------------------------------------------------------------ 新增设置
+    def _on_close_behavior(self):
+        """切换「关闭主窗口时」的行为，立即写配置。"""
+        from config import CFG
+        value = self.cmb_close.currentData()
+        if not value:
+            return
+        CFG.set("close_behavior", value)
+        if self.lifecycle is not None:
+            self.lifecycle.set_close_behavior(value)
+
+    def _on_encoder_mode(self):
+        """切换编码器模式。真正生效要等下次会话（编码器上下文不可热切）。"""
+        from config import CFG
+        value = self.cmb_encoder.currentData()
+        if not value:
+            return
+        CFG.set("encoder_mode", value)
+        import encoder as _enc
+        choice = _enc.choose(value)
+        self.lbl_encoder.setText(
+            "%s · %s" % (choice["reason"], choice["encoder"]))
+        self.sig_toast.emit("ok", "编码器：%s（下次连接生效）"
+                            % choice["reason"])
+
+    def _probe_encoder_async(self):
+        def work():
+            try:
+                import encoder as _enc
+                st = _enc.probe(force=True)
+                text = _enc.status_text(st)
+            except Exception as e:
+                text = "探测失败：%s" % e
+            # 回主线程更新
+            QTimer.singleShot(0, lambda: self.lbl_encoder.setText(text))
+
+        threading.Thread(target=work, daemon=True, name="EncProbe").start()
+
+
+    # ------------------------------------------------------------ 身份
+    def refresh_identity(self):
+        from config import CFG
+        dev = CFG.device_id
+        self.lbl_device.setText(" ".join(
+            [dev[0:3], dev[3:6], dev[6:9]] if len(dev) >= 9 else [dev]))
+        self.lbl_pin.setText(CFG.pin)
+        self._update_endpoint()
+        self._build_qr()
+
+    def _update_endpoint(self):
+        from config import CFG
+        import connect_info
+        port = int(CFG.get("port"))
+        lines = []
+        lines.append("本机  http://127.0.0.1:%d/ws" % port)
+        lan = connect_info.primary_lan_ip()
+        if lan and not lan.startswith("127."):
+            lines.append("局域网  %s:%d" % (lan, port))
+        host = self._tunnel_host()
+        if host:
+            lines.append("公网  wss://%s/ws" % host)
+        self.lbl_endpoint.setText("\n".join(lines))
+
+    def _tunnel_host(self) -> str:
+        for p in (Path.home() / ".cloudflared" / "config.yml",
+                  Path("D:/Desktop/sx/config.yml")):
+            try:
+                if not p.exists():
+                    continue
+                for line in p.read_text(encoding="utf-8",
+                                        errors="ignore").splitlines():
+                    line = line.strip()
+                    if line.startswith("- hostname:"):
+                        return line.split(":", 1)[1].strip()
+            except Exception:
+                pass
+        return ""
+
+    def _build_qr(self):
+        from config import CFG
+        import connect_info
+        import qr_render
+        import wol
+
+        mac = ""
+        try:
+            mac = wol.info().get("mac", "")
+        except Exception:
+            pass
+        uri = connect_info.build_uri(
+            device_id=CFG.device_id,
+            pin=CFG.pin,
+            host=self._tunnel_host() or connect_info.primary_lan_ip(),
+            port=int(CFG.get("port")),
+            tls=bool(self._tunnel_host()),
+            lan_ip=connect_info.primary_lan_ip(),
+            mac=mac,
+            name=str(CFG.get("device_name")),
+        )
+        pm = qr_render.render_qpixmap(uri, 256)
+        if pm is None or pm.isNull():
+            self.qr_label.setText("二维码不可用\n(装 qrcode)")
+            return
+        self._qr_pixmap = pm
+        self.qr_label.setPixmap(pm.scaled(124, 124, Qt.KeepAspectRatio,
+                                          Qt.SmoothTransformation))
+        self.sig_qr.emit(uri)
+
+    def _on_qr(self, uri: str):
+        pass    # 预留给"复制连接串"按钮
+
+    def _rotate_pin(self):
+        import secrets
+        from config import CFG
+        new = "".join(secrets.choice("0123456789") for _ in range(6))
+        CFG.set("pin", new)
+        self.lbl_pin.setText(new)
+        self._build_qr()
+        self.sig_toast.emit("ok", "已更换临时密码：%s" % new)
+
+    # ------------------------------------------------------------ 设置推送
+    def _push_quality(self):
+        if not self.host:
+            return
+        try:
+            fps = self.cmb_fps.currentData()
+            width = self.cmb_width.currentData()
+            bitrate = self.sld_bitrate.value()
+            self.host.apply_quality({
+                "fps": fps, "maxWidth": width, "bitrateKbps": bitrate})
+            self.lbl_bitrate.setText("%.1f Mbps" % (bitrate / 1000.0))
+            from config import CFG
+            CFG.set("fps", fps)
+            CFG.set("max_width", width)
+            CFG.set("video_bitrate_kbps", bitrate)
+        except Exception as e:
+            log.debug("push quality failed: %s", e)
+
+    def _on_bitrate_slide(self, v: int):
+        self.lbl_bitrate.setText("%.1f Mbps" % (v / 1000.0))
+
+    def _toggle_clipboard(self, on: bool):
+        if self.host:
+            self.host.apply_setting("clipboard_sync", on)
+        self.sig_toast.emit("ok", "剪贴板同步已%s" % ("开启" if on else "关闭"))
+
+    def _toggle_audio(self, on: bool):
+        if self.host:
+            r = self.host.apply_audio(on)
+            if not r.get("ok"):
+                self.sig_toast.emit("warn", r.get("message", "音频不可用"))
+                self.chk_audio.setChecked(False)
+
+    def _switch_monitor(self):
+        if not self.host:
+            return
+        idx = self.cmb_monitor.currentData()
+        self.host.apply_quality({"monitor": idx})
+
+    def refresh_monitors(self):
+        try:
+            from capture.displays import list_monitors
+            mons = list_monitors()
+        except Exception:
+            mons = []
+        cur = self.cmb_monitor.currentIndex()
+        self.cmb_monitor.blockSignals(True)
+        self.cmb_monitor.clear()
+        for m in mons:
+            label = "%dx%d%s" % (m["width"], m["height"],
+                                 "  (主)" if m["primary"] else "")
+            self.cmb_monitor.addItem(label, m["index"])
+        if not mons:
+            self.cmb_monitor.addItem("主显示器", 0)
+        self.cmb_monitor.setCurrentIndex(min(cur, self.cmb_monitor.count() - 1))
+        self.cmb_monitor.blockSignals(False)
+
+    # ------------------------------------------------------------ 自检
+    def _run_diag(self):
+        self.btn_diag.setEnabled(False)
+        self.lbl_diag_hint.setText("检查中…")
+
+        def work():
+            import diagnostics
+            try:
+                from config import CFG
+                r = diagnostics.run_all(int(CFG.get("port")),
+                                        include_firewall=True)
+            except Exception as e:
+                r = {"ok": False, "failed": ["crash"], "total": 0,
+                     "passed": 0, "results": {}, "error": str(e)}
+            self.sig_diag.emit(r)
+
+        threading.Thread(target=work, daemon=True, name="Diag").start()
+
+    def _run_fix(self):
+        self.btn_fix.setEnabled(False)
+        self.lbl_diag_hint.setText("修复中…")
+
+        def work():
+            import diagnostics
+            try:
+                from config import CFG
+                diagnostics.fix_startup(True)
+                diagnostics.fix_firewall(int(CFG.get("port")))
+                r = diagnostics.run_all(int(CFG.get("port")),
+                                        include_firewall=True)
+            except Exception as e:
+                r = {"ok": False, "failed": ["crash"], "total": 0,
+                     "passed": 0, "results": {}, "error": str(e)}
+            self.sig_diag.emit(r)
+
+        threading.Thread(target=work, daemon=True, name="Fix").start()
+
+    def _on_diag(self, r: dict):
+        self.btn_diag.setEnabled(True)
+        self.btn_fix.setEnabled(True)
+
+        # 清空旧行
+        while self.diag_box.count():
+            item = self.diag_box.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
+
+        NAMES = {"port": "信令端口", "input": "输入引擎", "screen": "屏幕捕获",
+                 "clipboard": "剪贴板", "startup": "开机自启",
+                 "firewall": "防火墙"}
+        results = r.get("results") or {}
+        for key, name in NAMES.items():
+            v = results.get(key)
+            if not v:
+                continue
+            row = QWidget()
+            lay = QHBoxLayout(row)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(8)
+            d = Dot(C_OK if v.get("ok") else C_ERR, 8)
+            lay.addWidget(d)
+            nl = QLabel(name)
+            nl.setStyleSheet("font-size:12px;")
+            nl.setFixedWidth(76)
+            lay.addWidget(nl)
+            dl = QLabel(str(v.get("detail", ""))[:88])
+            dl.setStyleSheet("color:%s;font-size:11px;" % C_DIM)
+            dl.setWordWrap(False)
+            lay.addWidget(dl, 1)
+            ms = QLabel("%dms" % v.get("ms", 0))
+            ms.setStyleSheet("color:#5A6577;font-size:10px;")
+            lay.addWidget(ms)
+            self.diag_box.addWidget(row)
+
+        total = r.get("total", 0)
+        passed = r.get("passed", 0)
+        if r.get("ok"):
+            self.lbl_diag_hint.setText("全部通过（%d/%d）" % (passed, total))
+        else:
+            bad = "、".join(NAMES.get(k, k) for k in (r.get("failed") or []))
+            self.lbl_diag_hint.setText(
+                "通过 %d/%d，需要处理：%s" % (passed, total, bad))
+
+    # ------------------------------------------------------------ 状态刷新
+    def _on_tick(self):
+        if not self.host:
+            return
+        try:
+            snap = self.host.snapshot()
+        except Exception:
+            return
+        peer = snap.get("peer") or {}
+        active = bool(peer.get("active"))
+        state = peer.get("state") or "idle"
+        chans = peer.get("channels") or {}
+
+        if active and state == "connected":
+            self._connected = True
+            self.state_dot.set_color(C_OK)
+            self.state_label.setText("已连接")
+            self.state_label.setStyleSheet("color:%s;font-size:12px;" % C_OK)
+            ctl = chans.get("input", "")
+            self.lbl_peer.setText(
+                "会话 %s   ·  通道 input=%s" % (peer.get("sessionId", "-"), ctl))
+        elif active:
+            self._connected = False
+            self.state_dot.set_color(C_WARN)
+            self.state_label.setText("协商中")
+            self.state_label.setStyleSheet("color:%s;font-size:12px;" % C_WARN)
+            self.lbl_peer.setText("P2P 打洞中… (%s)" % state)
+        else:
+            self._connected = False
+            self.state_dot.set_color(C_DIM)
+            self.state_label.setText("未连接")
+            self.state_label.setStyleSheet("color:%s;font-size:12px;" % C_DIM)
+            self.lbl_peer.setText("等待控制端接入…")
+
+    def _on_state(self, state: str, detail: str):
+        self._on_tick()
+
+    def _on_stats(self, d: dict):
+        self._last_stats = d
+        if d.get("bitrateKbps"):
+            self.m_bitrate.set_value("%.0f kbps" % d["bitrateKbps"])
+        if d.get("rttMs") is not None:
+            self.m_rtt.set_value("%.0f ms" % d["rttMs"])
+        fps = d.get("fps") or d.get("grabberFps")
+        if fps:
+            self.m_fps.set_value("%.0f fps" % fps)
+        res = d.get("resolution") or []
+        if len(res) == 2 and res[0]:
+            self.m_res.set_value("%d×%d" % (res[0], res[1]))
+        if d.get("codec"):
+            self.m_codec.set_value(str(d["codec"]))
+
+    def _on_toast(self, level: str, message: str):
+        if self._tray:
+            icon = {"ok": QSystemTrayIcon.Information,
+                    "warn": QSystemTrayIcon.Warning,
+                    "err": QSystemTrayIcon.Critical}.get(
+                        level, QSystemTrayIcon.Information)
+            self._tray.showMessage("stxdesk", message, icon, 3000)
+        log.info("toast[%s] %s", level, message)
+
+    # ------------------------------------------------------------ 关闭行为
+    def closeEvent(self, e):
+        """点 × 的语义由 `window_lifecycle.WindowLifecycle` 接管。
+
+        它会判定四种情况（顺序很重要）：
+          1. 系统正在关机/注销  → 放行（绝不阻止系统关机）
+          2. 已在退出流程       → 放行
+          3. 用户设为"彻底退出"  → 走清理并退出
+          4. 其余              → 隐藏到托盘 + 首次提示气泡
+        """
+        if self.lifecycle is not None:
+            handled = self.lifecycle.handle_close(e)
+            if handled:
+                return
+            e.accept()
+            return
+
+        # ---- 兜底（lifecycle 未注入时，退化到最简行为）
+        if self._tray and self._tray.isVisible():
+            e.ignore()
+            self.hide()
+            self._tray.showMessage(
+                "stxdesk", "已最小化到托盘，仍在后台运行",
+                QSystemTrayIcon.Information, 2500)
+        else:
+            e.accept()
+
+
+# ---------------------------------------------------------------- 托盘
+class TrayController(QObject):
+    """QSystemTrayIcon 封装。
+
+    ★ 关于交接文档里"PyInstaller 托盘报错 5"的坑：
+      那个问题是旧项目用 **ctypes Shell_NotifyIcon** 直接调 Win32 API
+      导致的（PyInstaller 打包后消息窗口类注册被拦）。
+      PyQt5 的 QSystemTrayIcon 走的是 Qt 自己的 QPlatformSystemTrayIcon，
+      已经在无数 PyInstaller 项目里验证过可用。
+      本实现保留一个 powershell 兜底：QSystemTrayIcon 不可用时自动切换。
+    """
+
+    def __init__(self, window: MainWindow, on_quit):
+        super().__init__()
+        self.window = window
+        self.on_quit = on_quit
+        self.tray: t.Optional[QSystemTrayIcon] = None
+        self._fallback_proc = None
+
+    def start(self) -> bool:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            log.warning("system tray not available, using powershell fallback")
+            return self._start_fallback()
+
+        ic = _icon_path()
+        icon = QIcon(ic) if ic else self.window.windowIcon()
+        if icon.isNull():
+            # 兜底：画一个黑底白减号
+            pm = QPixmap(32, 32)
+            pm.fill(QColor("#000000"))
+            p = QPainter(pm)
+            p.fillRect(8, 14, 16, 4, QColor("#FFFFFF"))
+            p.end()
+            icon = QIcon(pm)
+
+        self.tray = QSystemTrayIcon(icon, self)
+        self.tray.setToolTip("stxdesk · 远程控制")
+
+        menu = QMenu()
+        act_show = menu.addAction("显示主界面")
+        act_show.triggered.connect(self._show_window)
+
+        act_code = menu.addAction("查看接入码")
+        act_code.triggered.connect(self._show_code)
+
+        menu.addSeparator()
+        act_quit = menu.addAction("退出程序")
+        act_quit.triggered.connect(self._quit)
+
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_activated)
+        self.tray.show()
+        self.window._tray = self.tray
+        log.info("tray icon started (Qt native)")
+        return True
+
+    def _on_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self._show_window()
+
+    def _show_window(self):
+        self.window.showNormal()
+        self.window.raise_()
+        self.window.activateWindow()
+
+    def _show_code(self):
+        from config import CFG
+        QMessageBox.information(
+            self.window, "接入码",
+            "设备号：%s\n临时密码：%s" % (CFG.device_id, CFG.pin))
+
+    def _quit(self):
+        try:
+            if self.tray:
+                self.tray.hide()
+        except Exception:
+            pass
+        if self._fallback_proc:
+            try:
+                self._fallback_proc.terminate()
+            except Exception:
+                pass
+        self.on_quit()
+
+    # ---------------------------------------------------------- PowerShell 兜底
+    def _start_fallback(self) -> bool:
+        """QSystemTrayIcon 不可用时，用 PowerShell + WinForms 画图标。
+
+        这条路是交接文档验证过的方案，作为最后兜底保留。
+        """
+        import subprocess
+        import sys
+        from config import VERSION
+
+        ico = ASSETS / "icon.ico"
+        if not ico.exists():
+            log.warning("no icon for fallback tray")
+            return False
+
+        ps = r'''
+param([string]$Icon, [string]$Tip)
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$ni = New-Object System.Windows.Forms.NotifyIcon
+$ni.Icon = New-Object System.Drawing.Icon($Icon)
+$ni.Text = $Tip
+$ni.Visible = $true
+$ni.add_MouseDoubleClick({ Start-Process "http://127.0.0.1:8443/" })
+$host.UI.RawUI.WindowTitle = "stxdesk-tray"
+# 必须有消息泵，否则脚本立刻退出
+[System.Windows.Forms.Application]::Run()
+'''
+        tmp = ASSETS / "_tray_fallback.ps1"
+        try:
+            # ★ UTF-8 带 BOM：PowerShell 5.1 否则按 GBK 解析，中文注释会把脚本切坏
+            tmp.write_text(ps, encoding="utf-8-sig")
+            kw = {}
+            if sys.platform == "win32":
+                kw["creationflags"] = 0x08000000
+            self._fallback_proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-WindowStyle", "Hidden", "-File", str(tmp),
+                 "-Icon", str(ico), "-Tip", "stxdesk v%s" % VERSION],
+                **kw)
+            log.info("tray fallback started (powershell)")
+            return True
+        except Exception as e:
+            log.warning("tray fallback failed: %s", e)
+            return False
+
+
+# ---------------------------------------------------------------- 独立运行
+def run_standalone(host=None) -> int:
+    """只起 UI（不启动 WebRTC），用于调试界面。"""
+    app = QApplication.instance() or QApplication([])
+    app.setApplicationName("stxdesk")
+    ic = _icon_path()
+    if ic:
+        app.setWindowIcon(QIcon(ic))
+
+    win = MainWindow(host)
+    tray = TrayController(win, lambda: (app.quit(), None)[1])
+    tray.start()
+    win.show()
+    win.refresh_monitors()
+    return app.exec_()
+
+
+if __name__ == "__main__":
+    import sys
+    logging.basicConfig(level=logging.INFO)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.exit(run_standalone())

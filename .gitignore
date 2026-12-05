@@ -1,0 +1,52 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+logs/*.log
+logs/boot.log
+config.json
+!config.json.example
+
+# PyInstaller
+*.spec.bak
+dist-release/
+
+# Android
+.gradle/
+local.properties
+*.iml
+.idea/
+build/
+captures/
+.externalNativeBuild/
+.cxx/
+app/release/
+*.apk
+*.aab
+*.jks
+*.keystore
+keystore.properties
+
+# 运行时数据（打包后生成）
+data/
+rt/
+
+# 站点预览图
+site/preview-*.png
+*.bak-*
+*.bak
+
+# 临时
+*.tmp
+*.log
+run_out.txt*
+build_log*.txt
+
+# 杂项
+.DS_Store
+Thumbs.db
+*.swp

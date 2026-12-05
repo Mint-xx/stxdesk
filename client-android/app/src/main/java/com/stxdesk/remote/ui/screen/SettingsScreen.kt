@@ -1,0 +1,711 @@
+package com.stxdesk.remote.ui.screen
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.stxdesk.remote.BuildConfig
+import com.stxdesk.remote.data.Dc
+import com.stxdesk.remote.data.Settings
+import com.stxdesk.remote.data.SettingsStore
+import com.stxdesk.remote.ui.fieldColors
+import com.stxdesk.remote.ui.theme.Pal
+import com.stxdesk.remote.ui.theme.StxDeskTheme
+import kotlinx.coroutines.launch
+
+class SettingsActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val store = SettingsStore(applicationContext)
+        setContent {
+            StxDeskTheme {
+                SettingsScreen(store = store, onBack = { finish() })
+            }
+        }
+    }
+}
+
+/**
+ * 设置页。所有项写到 DataStore，会话中途改动通过 DataChannel 实时下发。
+ *
+ * 分组逻辑（和 ToDesk 一致）：
+ *   鼠标控制 → 画面偏好 → 屏幕方向 → 音频 → 剪贴板 → 隐私与安全 → 关于
+ */
+@Composable
+fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var s by remember { mutableStateOf(Settings()) }
+    var loaded by remember { mutableStateOf(false) }
+
+    // ---- 服务器配置状态
+    //   hostDraft 是输入框的编辑态，只有点「保存」才写 DataStore。
+    //   直接绑 s.host 会导致每敲一个字符就落盘一次（DataStore 写盘有开销）。
+    var hostDraft by remember { mutableStateOf("") }
+    var portDraft by remember { mutableStateOf("443") }
+    var tlsDraft by remember { mutableStateOf(true) }
+    var hostDirty by remember { mutableStateOf(false) }
+    var showServerDialog by remember { mutableStateOf(false) }
+
+    // 默认值来自 BuildConfig，不写死
+    val defaultHost = BuildConfig.DEFAULT_SIGNAL_HOST
+    val defaultPort = BuildConfig.DEFAULT_SIGNAL_PORT
+    val defaultTls = BuildConfig.DEFAULT_SIGNAL_TLS
+
+    LaunchedEffect(Unit) {
+        s = store.snapshot()
+        hostDraft = s.host.ifBlank { defaultHost }
+        portDraft = (if (s.host.isBlank()) defaultPort else s.port).toString()
+        tlsDraft = if (s.host.isBlank()) defaultTls else s.tls
+        loaded = true
+    }
+
+    Column(
+        Modifier.fillMaxSize().background(Pal.Root)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 18.dp, vertical = 22.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("←", color = Pal.TextPrimary, fontSize = 20.sp,
+                modifier = Modifier.clickable(onClick = onBack).padding(8.dp))
+            Text("设置", color = Pal.TextPrimary, fontSize = 19.sp,
+                fontWeight = FontWeight.Bold)
+        }
+
+        if (!loaded) {
+            Text("加载中…", color = Pal.TextSecondary, fontSize = 12.sp)
+            return@Column
+        }
+
+        // ============ 信令服务器（自定义域名）
+        Section("信令服务器") {
+            Text(
+                "默认使用内置地址。自建服务器或换了隧道域名时，在这里填写。" +
+                    "留空恢复默认。",
+                color = Pal.TextSecondary, fontSize = 11.sp,
+            )
+            Spacer(Modifier.height(8.dp))
+
+            OutlinedTextField(
+                value = hostDraft,
+                onValueChange = {
+                    hostDraft = it
+                    hostDirty = true
+                },
+                label = { Text("域名 / IP", fontSize = 11.sp) },
+                placeholder = { Text(defaultHost, fontSize = 13.sp) },
+                singleLine = true,
+                textStyle = TextStyle(
+                    color = Pal.TextPrimary, fontSize = 14.sp,
+                    fontFamily = FontFamily.Monospace,
+                ),
+                shape = RoundedCornerShape(12.dp),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Uri,
+                    imeAction = ImeAction.Done,
+                ),
+                colors = fieldColors(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Spacer(Modifier.height(8.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = portDraft,
+                    onValueChange = {
+                        portDraft = it.filter { c -> c.isDigit() }.take(5)
+                        hostDirty = true
+                    },
+                    label = { Text("端口", fontSize = 11.sp) },
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        color = Pal.TextPrimary, fontSize = 14.sp,
+                        fontFamily = FontFamily.Monospace,
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number),
+                    colors = fieldColors(),
+                    modifier = Modifier.width(110.dp),
+                )
+                Text("TLS", color = Pal.TextSecondary, fontSize = 13.sp)
+                Switch(
+                    checked = tlsDraft,
+                    onCheckedChange = {
+                        tlsDraft = it
+                        hostDirty = true
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = Pal.Accent,
+                        uncheckedThumbColor = Color(0xFF6B7789),
+                        uncheckedTrackColor = Color(0xFF232A35),
+                    ),
+                )
+            }
+
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionChip(
+                    "保存",
+                    primary = true,
+                    enabled = hostDirty,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    val finalHost =
+                        hostDraft.trim().ifBlank { "" }        // 空 = 恢复默认
+                    val finalPort = portDraft.toIntOrNull() ?: defaultPort
+                    scope.launch {
+                        store.setHost(finalHost)
+                        store.setPort(finalPort)
+                        store.setTls(tlsDraft)
+                    }
+                    s = s.copy(
+                        host = finalHost,
+                        port = finalPort,
+                        tls = tlsDraft,
+                    )
+                    if (finalHost.isBlank()) {
+                        hostDraft = defaultHost
+                        portDraft = defaultPort.toString()
+                        tlsDraft = defaultTls
+                    }
+                    hostDirty = false
+                }
+                ActionChip("恢复默认", modifier = Modifier.weight(1f)) {
+                    hostDraft = ""
+                    portDraft = defaultPort.toString()
+                    tlsDraft = defaultTls
+                    hostDirty = true
+                    scope.launch {
+                        store.setHost("")
+                        store.setPort(defaultPort)
+                        store.setTls(defaultTls)
+                    }
+                    s = s.copy(host = "", port = defaultPort, tls = defaultTls)
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            ActionChip("查看服务器配置", modifier = Modifier.fillMaxWidth()) {
+                showServerDialog = true
+            }
+
+            if (hostDirty) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "有未保存的改动，点「保存」后下次连接生效",
+                    color = Pal.Warn, fontSize = 10.sp,
+                )
+            }
+        }
+
+        // ============ 鼠标控制
+        Section("鼠标控制") {
+            Text(
+                "绝对：手指位置直接对应屏幕位置，点击即到位。\n" +
+                    "相对：手指滑动 = 鼠标位移，适合游戏和精细操作。",
+                color = Pal.TextSecondary, fontSize = 11.sp,
+            )
+            Spacer(Modifier.height(6.dp))
+            Segmented(
+                options = listOf(
+                    Dc.COORD_RATIO to "绝对",
+                    Dc.COORD_REL to "相对",
+                ),
+                selected = s.mouseMode,
+            ) { v ->
+                s = s.copy(mouseMode = v)
+                scope.launch { store.setMouseMode(v) }
+            }
+        }
+
+        // ============ 画面偏好
+        Section("画面偏好") {
+            Text(
+                "帧率优先：降分辨率保 60fps，适合看视频/操作动画。\n" +
+                    "画质优先：保清晰度，适合看文档/写代码。",
+                color = Pal.TextSecondary, fontSize = 11.sp,
+            )
+            Spacer(Modifier.height(6.dp))
+            Segmented(
+                options = listOf(
+                    "fps" to "帧率",
+                    "balance" to "平衡",
+                    "quality" to "画质",
+                ),
+                selected = s.videoPref,
+            ) { v ->
+                s = s.copy(videoPref = v)
+                scope.launch { store.setVideoPref(v) }
+            }
+            val pref = Dc.VIDEO_PREFS[s.videoPref]
+            if (pref != null) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "当前将协商 ${pref.first} fps · 最大宽度 ${pref.second}px · " +
+                        "${pref.third / 1000}.0 Mbps",
+                    color = Pal.TextSecondary, fontSize = 10.sp,
+                )
+            }
+        }
+
+        // ============ 屏幕方向
+        Section("屏幕方向") {
+            ToggleRow(
+                title = "锁定横屏",
+                subtitle = "横屏更适合看宽屏桌面",
+                checked = s.lockLandscape,
+            ) { on ->
+                s = s.copy(lockLandscape = on)
+                scope.launch { store.setLockLandscape(on) }
+            }
+        }
+
+        // ============ 音频
+        Section("音频与麦克风") {
+            ToggleRow(
+                title = "传输电脑声音",
+                subtitle = "把被控端的系统声音传过来",
+                checked = s.audioOn,
+            ) { on ->
+                s = s.copy(audioOn = on)
+                scope.launch { store.setAudio(on) }
+            }
+            ToggleRow(
+                title = "麦克风对讲",
+                subtitle = "把你的声音送到被控端（第三阶段支持）",
+                checked = s.micOn,
+            ) { on ->
+                s = s.copy(micOn = on)
+                scope.launch { store.setMic(on) }
+            }
+        }
+
+        // ============ 剪贴板
+        Section("剪贴板") {
+            ToggleRow(
+                title = "双向同步",
+                subtitle = "手机复制自动同步到电脑，电脑复制自动同步到手机",
+                checked = s.clipboardSync,
+            ) { on ->
+                s = s.copy(clipboardSync = on)
+                scope.launch { store.setClipboard(on) }
+            }
+        }
+
+        // ============ 手势与防误触
+        Section("手势与防误触") {
+            ToggleRow(
+                title = "边缘防误触",
+                subtitle = "屏幕最边缘 ${s.edgeDp.toInt()}dp 不响应点击，避免全面屏手掌误触",
+                checked = s.edgeGuard,
+            ) { on ->
+                s = s.copy(edgeGuard = on)
+                scope.launch { store.setEdgeGuard(on) }
+            }
+            ToggleRow(
+                title = "双指上下滑 = 滚轮",
+                subtitle = "双指滑动映射为鼠标滚轮",
+                checked = s.twoFingerScroll,
+            ) { on ->
+                s = s.copy(twoFingerScroll = on)
+                scope.launch { store.setTwoFingerScroll(on) }
+            }
+            ToggleRow(
+                title = "三指轻触呼出键盘",
+                subtitle = "三指同时轻点屏幕唤起软键盘",
+                checked = s.threeFingerKeyboard,
+            ) { on ->
+                s = s.copy(threeFingerKeyboard = on)
+                scope.launch { store.setThreeFingerKeyboard(on) }
+            }
+            ToggleRow(
+                title = "四指轻触退出会话",
+                subtitle = "四指同时轻点立即断开（防误触时建议保留）",
+                checked = s.fourFingerExit,
+            ) { on ->
+                s = s.copy(fourFingerExit = on)
+                scope.launch { store.setFourFingerExit(on) }
+            }
+            ToggleRow(
+                title = "音量键控制远端音量",
+                subtitle = "仅在开启音频传输时生效；关闭后音量键调本机",
+                checked = s.volumeKeyMapping,
+            ) { on ->
+                s = s.copy(volumeKeyMapping = on)
+                scope.launch { store.setVolumeKeyMapping(on) }
+            }
+        }
+
+        // ============ 隐私
+        Section("隐私与指纹") {
+            Text(
+                "P2P 公钥哈希",
+                color = Pal.TextPrimary, fontSize = 13.sp,
+            )
+            Text(
+                if (s.p2pKeyHash.isBlank()) "（连接建立后生成，可用于验证未遭中间人）"
+                else s.p2pKeyHash,
+                color = Pal.TextSecondary, fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+            Spacer(Modifier.height(10.dp))
+            ToggleRow(
+                title = "保存画面预览",
+                subtitle = "断开后保留最后一帧缩略图",
+                checked = s.savePreview,
+            ) { on ->
+                s = s.copy(savePreview = on)
+                scope.launch { store.setSavePreview(on) }
+            }
+            Spacer(Modifier.height(6.dp))
+            BtnRow("清除所有预览图") {
+                // 删掉 cache 目录下的预览
+                val dir = java.io.File(ctx.cacheDir, "previews")
+                dir.deleteRecursively()
+            }
+        }
+
+        // ============ 关于
+        Section("关于") {
+            KeyValue("版本", "0.1.0")
+            KeyValue("传输", "WebRTC P2P（画面不经服务器）")
+            KeyValue("视频编码", "H.264（Android 硬解）")
+            KeyValue("信令", "WSS over Cloudflare Tunnel")
+            Spacer(Modifier.height(8.dp))
+            BtnRow("清除访问码") {
+                scope.launch { store.clearPin() }
+                s = s.copy(pin = "")
+            }
+        }
+
+        Spacer(Modifier.height(20.dp))
+    }
+
+    // ============ 服务器配置弹窗
+    if (showServerDialog) {
+        ServerConfigDialog(
+            host = s.host.ifBlank { defaultHost },
+            port = if (s.host.isBlank()) defaultPort else s.port,
+            tls = if (s.host.isBlank()) defaultTls else s.tls,
+            isCustom = s.host.isNotBlank(),
+            onDismiss = { showServerDialog = false },
+        )
+    }
+}
+
+/**
+ * 服务器配置清单弹窗。
+ *
+ * 展示三层信息：
+ *   ① 信令（WS 地址）—— 从 DataStore / BuildConfig 拼出来
+ *   ② STUN —— 硬编码的公共 STUN（与被控端 config.py 的 DEFAULTS 一致）
+ *   ③ TURN —— 通常为空，需要用户在被控端自建
+ *
+ * 为什么 STUN/TURN 是写死的：
+ *   它们在**被控端** config.json 里配置，APK 拿不到。
+ *   信令 welcome 帧里会下发 iceServers，但设置页打开时可能还没连接。
+ *   这里展示的是"默认值 + 提示"，真实生效值以 welcome 为准。
+ */
+@Composable
+private fun ServerConfigDialog(
+    host: String,
+    port: Int,
+    tls: Boolean,
+    isCustom: Boolean,
+    onDismiss: () -> Unit,
+) {
+    val scheme = if (tls) "wss" else "ws"
+    val wsUrl = "$scheme://$host:$port/ws"
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Pal.Card,
+        shape = RoundedCornerShape(18.dp),
+        title = {
+            Text(
+                "服务器配置",
+                color = Pal.TextPrimary,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                // ---- 信令
+                ConfigBlock(
+                    label = "信令服务器（WebSocket）",
+                    value = wsUrl,
+                    note = if (isCustom) "自定义" else "内置默认",
+                    highlight = true,
+                )
+
+                // ---- STUN
+                ConfigBlock(
+                    label = "STUN",
+                    value = "stun:stun.l.google.com:19302\n" +
+                        "stun:stun.cloudflare.com:3478",
+                    note = "用于 NAT 打洞，公共服务器",
+                )
+
+                // ---- TURN
+                ConfigBlock(
+                    label = "TURN",
+                    value = "（未配置）",
+                    note = "对称型 NAT 需要中继兜底。\n" +
+                        "在被控端 config.json 的 turn 字段填写，" +
+                        "连接时自动下发。",
+                    dim = true,
+                )
+
+                // ---- 说明
+                Box(
+                    Modifier.fillMaxWidth()
+                        .background(Color(0xFF14181F), RoundedCornerShape(10.dp))
+                        .padding(11.dp)
+                ) {
+                    Text(
+                        "实际生效的 ICE 服务器由被控端在握手时下发。" +
+                            "此页展示的是当前配置与默认值。",
+                        color = Color(0xFF5A6478),
+                        fontSize = 10.sp,
+                        lineHeight = 15.sp,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", color = Pal.Accent, fontSize = 13.sp)
+            }
+        },
+    )
+}
+
+@Composable
+private fun ConfigBlock(
+    label: String,
+    value: String,
+    note: String = "",
+    highlight: Boolean = false,
+    dim: Boolean = false,
+) {
+    Column(
+        Modifier.fillMaxWidth()
+            .background(
+                if (highlight) Color(0xFF1A2330) else Color(0xFF14181F),
+                RoundedCornerShape(10.dp),
+            )
+            .border(
+                1.dp,
+                if (highlight) Color(0xFF2A3E5A) else Color.Transparent,
+                RoundedCornerShape(10.dp),
+            )
+            .padding(11.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            label,
+            color = if (dim) Color(0xFF5A6478) else Pal.TextSecondary,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        Text(
+            value,
+            color = if (dim) Color(0xFF6B7789) else Pal.TextPrimary,
+            fontSize = 11.5.sp,
+            fontFamily = FontFamily.Monospace,
+            lineHeight = 16.sp,
+        )
+        if (note.isNotBlank()) {
+            Text(
+                note,
+                color = Color(0xFF4A5568),
+                fontSize = 9.5.sp,
+                lineHeight = 14.sp,
+            )
+        }
+    }
+}
+
+/** 通用动作按钮（带禁用态）。 */
+@Composable
+private fun ActionChip(
+    label: String,
+    primary: Boolean = false,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val bg = when {
+        !enabled -> Color(0xFF1A1F27)
+        primary -> Pal.Accent
+        else -> Color(0xFF232A35)
+    }
+    Box(
+        modifier
+            .height(40.dp)
+            .background(bg, RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            color = when {
+                !enabled -> Color(0xFF4A5568)
+                primary -> Color.White
+                else -> Pal.TextPrimary
+            },
+            fontSize = 12.sp,
+            fontWeight = if (primary) FontWeight.SemiBold else FontWeight.Normal,
+        )
+    }
+}
+
+// ---------------------------------------------------------------- 组件
+@Composable
+private fun Section(title: String, content: @Composable () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth()
+            .background(Pal.Card, RoundedCornerShape(14.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(title, color = Pal.TextPrimary, fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(2.dp))
+        content()
+    }
+}
+
+@Composable
+private fun Segmented(
+    options: List<Pair<String, String>>,
+    selected: String,
+    onSelect: (String) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth()
+            .background(Color(0xFF10141A), RoundedCornerShape(10.dp))
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        options.forEach { (value, label) ->
+            val active = value == selected
+            Box(
+                Modifier
+                    .weight(1f)
+                    .background(
+                        if (active) Pal.Accent else Color.Transparent,
+                        RoundedCornerShape(8.dp))
+                    .clickable { onSelect(value) }
+                    .padding(vertical = 9.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    label,
+                    color = if (active) Color.White else Pal.TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = if (active) FontWeight.SemiBold
+                    else FontWeight.Normal,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onChange: (Boolean) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = Pal.TextPrimary, fontSize = 13.sp)
+            Text(subtitle, color = Pal.TextSecondary, fontSize = 10.sp)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = Pal.Accent,
+                uncheckedThumbColor = Color(0xFF6B7789),
+                uncheckedTrackColor = Color(0xFF232A35),
+            ),
+        )
+    }
+}
+
+@Composable
+private fun KeyValue(k: String, v: String) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+        Text(k, color = Pal.TextSecondary, fontSize = 12.sp,
+            modifier = Modifier.width(96.dp))
+        Text(v, color = Pal.TextPrimary, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun BtnRow(label: String, onClick: () -> Unit) {
+    Box(
+        Modifier.fillMaxWidth()
+            .background(Color(0xFF232A35), RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 11.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, color = Pal.TextPrimary, fontSize = 12.sp)
+    }
+}
