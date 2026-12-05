@@ -230,15 +230,17 @@ def collect_assets(version: str, build_zip: bool = True) -> list[tuple[Path, str
                  / "apk" / "debug" / "app-debug.apk")
 
     if apk_release.exists():
-        # ★ 只传 release：debug 版带 .debug 后缀包名，用户装了两份会冲突
+        # ★ 优先 release：已签名 + R8 压缩（20MB vs debug 43MB）。
+        #   只传这一个 —— debug 版带 .debug 后缀包名，用户装了两份会冲突。
         assets.append((apk_release, "stxdesk.apk"))
+        log("APK: release 签名版 %.1f MB"
+            % (apk_release.stat().st_size / 1024 / 1024))
     elif apk_debug.exists():
-        # 回退到 debug，并在文件名里标明，避免用户以为是正式版
         assets.append((apk_debug, "stxdesk.apk"))
-        assets.append((apk_debug, "stxdesk-debug.apk"))
-        warn("只有 debug APK，已同时提供 stxdesk-debug.apk 标识版本")
+        warn("只有 debug APK（未签名，43MB）。正式发布请先："
+             "keytool 生成 keystore → gradle :app:assembleRelease")
     else:
-        warn("未找到 APK（先跑 gradle :app:assembleDebug）")
+        warn("未找到 APK（先跑 gradle :app:assembleDebug 或 assembleRelease）")
 
     # ---- 4) 自动更新清单
     manifest = OUT / "version.json"

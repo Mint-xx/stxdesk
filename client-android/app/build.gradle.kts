@@ -35,12 +35,25 @@ android {
     }
 
     // ---------- 签名 ----------
+    //
+    // ★ storeFile 的路径基准是 **app 模块目录**（client-android/app/），
+    //   因为 Gradle 在这里用 file() 解析。写 "app/xxx.jks" 会变成
+    //   client-android/app/app/xxx.jks（实测踩过，validateSigningRelease 报错）。
     val keystoreProps = rootProject.file("keystore.properties")
+    val hasKeystore = keystoreProps.exists() &&
+        runCatching {
+            val p = Properties()
+            keystoreProps.inputStream().use { p.load(it) }
+            val f = file(p.getProperty("storeFile", "stxdesk-release.jks"))
+            f.exists()
+        }.getOrDefault(false)
+
     if (keystoreProps.exists()) {
         val props = Properties().apply { keystoreProps.inputStream().use { load(it) } }
+        val ksFile = file(props.getProperty("storeFile", "stxdesk-release.jks"))
         signingConfigs {
             create("release") {
-                storeFile = file(props.getProperty("storeFile", "app/stxdesk-release.jks"))
+                storeFile = ksFile
                 storePassword = props.getProperty("storePassword", "")
                 keyAlias = props.getProperty("keyAlias", "stxdesk")
                 keyPassword = props.getProperty("keyPassword", "")
@@ -49,6 +62,9 @@ android {
                 enableV3Signing = true      // Android 9+
             }
         }
+        println("[stxdesk] release signing: ${ksFile.path} (exists=${ksFile.exists()})")
+    } else {
+        println("[stxdesk] WARN: keystore.properties not found, release will be unsigned")
     }
 
     buildFeatures {
@@ -64,7 +80,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            if (keystoreProps.exists()) {
+            if (keystoreProps.exists() && hasKeystore) {
                 signingConfig = signingConfigs.getByName("release")
             }
         }
