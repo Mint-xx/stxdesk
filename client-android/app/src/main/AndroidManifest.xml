@@ -57,12 +57,13 @@
             </intent-filter>
         </activity>
 
-        <activity
+                <activity
             android:name=".ui.screen.RemoteVideoActivity"
             android:exported="false"
             android:screenOrientation="fullSensor"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|density"
-            android:theme="@style/Theme.StxDesk.Fullscreen" />
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|density|uiMode"
+            android:theme="@style/Theme.StxDesk.Fullscreen"
+            android:supportsPictureInPicture="true" />
 
         <activity
             android:name=".ui.screen.SettingsActivity"

@@ -204,6 +204,10 @@ class WebRtcManager(
     private val queueLock = Any()
 
     private val fileSinks = ConcurrentHashMap<Int, FileSink>()
+    /** 上传用的 handle 序号（下载用负数避开）。 */
+    private val fileHandleSeq = java.util.concurrent.atomic.AtomicInteger(1)
+    /** 文件分片帧的 magic（与后端 filetransfer.MAGIC_FILE 一致）。 */
+    private val MAGIC_FILE: Byte = 0x01
 
     // ------------------------------------------------------------ 初始化
     private fun ensureFactory() {
@@ -663,9 +667,13 @@ class WebRtcManager(
                     name = obj.str("name") ?: "",
                     size = obj.str("size")?.toLongOrNull() ?: 0L,
                 ))
-            "put_ready" -> emit(
-                DcEvent.FileEnd(
-                    obj.str("handle")?.toIntOrNull() ?: 0, true, "ready"))
+            "put_ready" -> {
+                // ★ 上传流程要拿到后端分配的 handle 才能发分片。
+                //   先交给等待中的上传线程，再照常发事件（UI 可显示"开始"）。
+                val h = obj.str("handle")?.toIntOrNull() ?: 0
+                onUploadReady(h)
+                emit(DcEvent.FileEnd(h, true, "ready"))
+            }
             "get_end", "put_done" -> emit(
                 DcEvent.FileEnd(
                     obj.str("handle")?.toIntOrNull() ?: 0, true,
@@ -828,6 +836,171 @@ class WebRtcManager(
 
     fun sendQuality(fps: Int, maxWidth: Int, bitrateKbps: Int): Boolean =
         sendCtrl("""{"type":"quality","fps":$fps,"maxWidth":$maxWidth,"bitrateKbps":$bitrateKbps}""")
+
+
+    // ------------------------------------------------------------ 文件上传
+    /**
+     * 上传文件到被控端。
+     *
+     * 协议（严格对齐 server-python/filetransfer.py）
+     * ============================================
+     *   控制帧（JSON → input 通道）：
+     *     {"type":"file","op":"put_begin","path":"C:\\dir\\name","size":N}
+     *        → 被控端回 {"op":"put_ready","handle":H}
+     *     {"type":"file","op":"put_end","handle":H}
+     *     {"type":"file","op":"cancel","handle":H}
+     *
+     *   数据分片（二进制 → bulk 通道）：
+     *     [0]      MAGIC_FILE (0x01)
+     *     [1..2]   handle (uint16 LE)
+     *     [3..]    数据
+     *
+     * ★ handle 是 1+2 字节，不是 4 字节 int32 —— 这是读后端源码
+     *   struct.unpack("<H", data[1:3]) 确认的。写错会被后端直接丢弃
+     *   （handle 解析错 → sess is None → return），表现为"传完没反应"。
+     *
+     * ★ path 必须是**完整路径**（后端用 _safe_path 做越权校验），
+     *   所以远端目录 + 文件名在这里拼好再发。
+     *
+     * 背压：bulk 的 bufferedAmount > 1MB 就等。
+     * 不等待会撑爆 SCTP 发送缓冲，连带键鼠通道一起卡住。
+     *
+     * @return 是否成功（调用方在 IO 线程里跑）
+     */
+    fun uploadFile(
+        input: java.io.InputStream,
+        name: String,
+        sizeHint: Long,
+        remoteDir: String,
+    ): Boolean {
+        val ctrl = channels[DC_INPUT]
+        val bulk = channels[DC_BULK]
+        if (ctrl == null || bulk == null) {
+            log("upload: channels not ready")
+            return false
+        }
+
+        // ---- 拼完整路径（Windows 分隔符）
+        val dir = remoteDir.trim().ifBlank {
+            // 没指定目录 → 用被控端桌面
+            System.getProperty("user.home") ?: "C:\\"
+        }
+        val sep = if (dir.endsWith("\\") || dir.endsWith("/")) "" else "\\"
+        val fullPath = dir + sep + name
+
+        // ---- 1) put_begin
+        sendJson(DC_INPUT, org.json.JSONObject().apply {
+            put("type", "file")
+            put("op", "put_begin")
+            put("path", fullPath)
+            put("size", if (sizeHint > 0) sizeHint else 0)
+        }.toString())
+
+        // 等 put_ready 拿到后端分配的 handle（最多 5 秒）
+        val handle = awaitUploadHandle(5_000)
+        if (handle < 0) {
+            log("upload: put_ready timeout for $fullPath")
+            return false
+        }
+        log("upload: handle=$handle path=$fullPath")
+
+        // ---- 2) 分片
+        val CHUNK = 64 * 1024
+        val buf = ByteArray(CHUNK)
+        var total = 0L
+        try {
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+
+                // 背压
+                var waited = 0
+                while (bulk.bufferedAmount() > 1024 * 1024L && waited < 500) {
+                    Thread.sleep(10)
+                    waited++
+                }
+                if (waited >= 500) {
+                    log("upload: backpressure timeout at ${total}B")
+                    cancelUpload(handle)
+                    return false
+                }
+
+                // 3 字节头：magic + handle(uint16 LE)
+                val frame = ByteArray(3 + n)
+                frame[0] = MAGIC_FILE
+                frame[1] = (handle and 0xFF).toByte()
+                frame[2] = ((handle shr 8) and 0xFF).toByte()
+                System.arraycopy(buf, 0, frame, 3, n)
+
+                val ok = bulk.send(DataChannel.Buffer(
+                    java.nio.ByteBuffer.wrap(frame), true))
+                if (!ok) {
+                    log("upload: send failed at ${total}B")
+                    cancelUpload(handle)
+                    return false
+                }
+                total += n
+                uploadProgress = if (sizeHint > 0)
+                    (total.toFloat() / sizeHint).coerceIn(0f, 1f) else 0f
+            }
+        } catch (e: Exception) {
+            log("upload aborted: ${e.message}")
+            cancelUpload(handle)
+            return false
+        } finally {
+            runCatching { input.close() }
+        }
+
+        // ---- 3) put_end
+        sendJson(DC_INPUT,
+            """{"type":"file","op":"put_end","handle":$handle}""")
+        uploadProgress = 0f
+        log("upload done: $name ($total B)")
+        return true
+    }
+
+    /** 等后端回 put_ready，拿到 handle。超时返回 -1。 */
+    private fun awaitUploadHandle(timeoutMs: Long): Int {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            pendingUploadHandle?.let {
+                pendingUploadHandle = null
+                return it
+            }
+            Thread.sleep(20)
+        }
+        return -1
+    }
+
+    /** DcEvent.FileReady 里调用，把后端分配的 handle 交给上传线程。 */
+    fun onUploadReady(handle: Int) {
+        pendingUploadHandle = handle
+    }
+
+    @Volatile
+    private var pendingUploadHandle: Int? = null
+
+    private fun cancelUpload(handle: Int) {
+        sendJson(DC_INPUT,
+            """{"type":"file","op":"cancel","handle":$handle}""")
+        uploadProgress = 0f
+    }
+
+    /** 上传进度 0~1（UI 轮询）。 */
+    @Volatile
+    var uploadProgress: Float = 0f
+        private set
+
+    /** 往指定通道发一段 JSON（binary=false）。 */
+    private fun sendJson(label: String, json: String): Boolean {
+        return try {
+            channels[label]?.send(DataChannel.Buffer(
+                java.nio.ByteBuffer.wrap(json.toByteArray()), false)) ?: false
+        } catch (e: Exception) {
+            log("sendJson($label) failed: ${e.message}")
+            false
+        }
+    }
 
     val inputReady: Boolean
         get() = channels[DC_INPUT]?.state() == DataChannel.State.OPEN

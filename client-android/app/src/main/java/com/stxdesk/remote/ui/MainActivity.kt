@@ -61,6 +61,16 @@ import com.stxdesk.remote.ui.screen.SettingsActivity
 import com.stxdesk.remote.ui.theme.Pal
 import com.stxdesk.remote.ui.theme.StxDeskTheme
 import kotlinx.coroutines.launch
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.DesktopWindows
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.WifiTethering
+import androidx.compose.material3.Icon
+import androidx.compose.ui.graphics.vector.ImageVector
+import android.content.pm.ActivityInfo
+import androidx.lifecycle.lifecycleScope
 
 /**
  * 首页：设备码输入 + 扫码 + 历史 + 快捷入口。
@@ -82,9 +92,34 @@ class MainActivity : ComponentActivity() {
     }
     private val scanned = mutableStateOf<String?>(null)
 
+    // ---- 主题（从 DataStore 读，驱动全局配色）
+    private var themeMode by mutableStateOf("dark")
+    private var accentColor by mutableStateOf(0)
+
+    /**
+     * 从 DataStore 刷新主题。
+     *
+     * onCreate 与 onResume 都调用 —— 用户从设置页改完主题返回时必须
+     * 立刻生效，否则要杀进程重开才看到变化。
+     */
+    private fun refreshTheme() {
+        lifecycleScope.launch {
+            val s = runCatching { store.snapshot() }.getOrNull() ?: return@launch
+            themeMode = s.theme
+            accentColor = s.accentColor
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshTheme()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = SettingsStore(applicationContext)
+        // 首次进入就读主题（onResume 也会调，但那时可能已画了一帧深色）
+        refreshTheme()
 
         // Android 13+ 需要显式申请通知权限，否则前台服务的通知不显示
         if (Build.VERSION.SDK_INT >= 33) {
@@ -98,7 +133,14 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            StxDeskTheme {
+            // ★ 主题必须在 Activity 自己的 setContent 作用域里读。
+            //   HomeScreen 是外部顶层 Composable，访问不到 Activity 的
+            //   private 字段 —— 之前把读取写在 HomeScreen 里编译不过。
+            //
+            //   用 LaunchedEffect + DataStore 快照：首次组合时读一次，
+            //   用户从设置页返回时 MainActivity.onResume 会重新读
+            //   （见 refreshTheme）。
+            StxDeskTheme(mode = themeMode, accent = accentColor) {
                 HomeScreen(
                     store = store,
                     incomingUri = scanned.value,
@@ -191,7 +233,9 @@ fun HomeScreen(
                 Text("远程控制", color = Pal.TextSecondary, fontSize = 11.sp)
             }
             IconButton(onClick = onSettings) {
-                Text("⚙", color = Pal.TextSecondary, fontSize = 19.sp)
+                Icon(Icons.Filled.Settings, null,
+                tint = Pal.TextSecondary,
+                modifier = Modifier.size(19.dp))
             }
         }
 
@@ -326,7 +370,7 @@ fun HomeScreen(
         Spacer(Modifier.height(8.dp))
         Text("快捷功能", color = Pal.TextSecondary, fontSize = 12.sp)
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            QuickTile("🖥", "极速直连", "同网段秒连", Modifier.weight(1f)) {
+            QuickTile(Icons.Filled.WifiTethering, "极速直连", "同网段秒连", Modifier.weight(1f)) {
                 devices.firstOrNull()?.let { d ->
                     onConnect(
                         Target(
@@ -341,13 +385,13 @@ fun HomeScreen(
                     )
                 }
             }
-            QuickTile("⚡", "网络唤醒", "叫醒关机电脑", Modifier.weight(1f), onWol)
+            QuickTile(Icons.Filled.Bolt, "网络唤醒", "叫醒关机电脑", Modifier.weight(1f), onWol)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            QuickTile("📁", "文件传输", "会话内可浏览", Modifier.weight(1f)) {
+            QuickTile(Icons.Filled.Folder, "文件传输", "会话内可浏览", Modifier.weight(1f)) {
                 // 文件面板在会话里打开
             }
-            QuickTile("⚙", "设置", "鼠标 / 画质", Modifier.weight(1f), onSettings)
+            QuickTile(Icons.Filled.Settings, "设置", "鼠标 / 画质", Modifier.weight(1f), onSettings)
         }
 
         // ---- 最近连接的设备（带用户备注 + 持久密码）
@@ -375,7 +419,9 @@ fun HomeScreen(
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("🖥", fontSize = 15.sp)
+                    Icon(Icons.Filled.DesktopWindows, null,
+                tint = Color.White,
+                modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
@@ -430,7 +476,7 @@ private fun LogoMark(size: Int = 38) {
 
 @Composable
 private fun QuickTile(
-    icon: String, title: String, subtitle: String,
+    icon: ImageVector, title: String, subtitle: String,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
@@ -441,7 +487,8 @@ private fun QuickTile(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        Text(icon, fontSize = 18.sp)
+        Icon(icon, null, tint = Pal.Accent,
+            modifier = Modifier.size(19.dp))
         Text(title, color = Pal.TextPrimary, fontSize = 13.sp,
             fontWeight = FontWeight.Medium)
         Text(subtitle, color = Pal.TextSecondary, fontSize = 10.sp)

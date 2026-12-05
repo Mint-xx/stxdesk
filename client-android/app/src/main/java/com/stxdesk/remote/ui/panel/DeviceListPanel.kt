@@ -36,6 +36,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.stxdesk.remote.data.DeviceRecord
 import com.stxdesk.remote.ui.theme.Pal
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material3.Icon
 
 /**
  * 设备列表面板：备注编辑 + 持久密码 + 快速连接。
@@ -119,7 +122,9 @@ fun DeviceListPanel(
                                     Color(0xFF232A35), RoundedCornerShape(9.dp)),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text("🖥", fontSize = 13.sp)
+                            Icon(Icons.Filled.Computer, null,
+                    tint = Pal.TextSecondary,
+                    modifier = Modifier.size(14.dp))
                         }
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {

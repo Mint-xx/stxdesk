@@ -54,3 +54,11 @@ Thumbs.db
 # 安装包产物
 *.zip
 client-android/*.txt
+
+# PyInstaller 中间产物（安装器）
+build_inst/
+build_inst2/
+build_setup/
+build_*/
+t1.exe
+direct-copy.exe

@@ -96,6 +96,19 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.webrtc.SurfaceViewRenderer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Monitor
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.Icon
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.material.icons.filled.PictureInPictureAlt
+import android.net.Uri
+import kotlinx.coroutines.withContext
+import com.stxdesk.remote.ui.panel.humanSize
 
 private const val TAG = "RemoteVideo"
 
@@ -155,6 +168,10 @@ class RemoteVideoActivity : ComponentActivity() {
 
     // ---- UI 状态
     private var linkState by mutableStateOf(LinkState.IDLE)
+
+    /** 主题模式与强调色 */
+    private var themeMode by mutableStateOf("dark")
+    private var accentColor by mutableStateOf(0)
     private var stats by mutableStateOf(StatsData())
     private var remoteSize by mutableStateOf(1920 to 1080)
     private var lastLog by mutableStateOf("")
@@ -192,6 +209,16 @@ class RemoteVideoActivity : ComponentActivity() {
     private var recorder: ScreenCapture.Recorder? = null
     private var voiceMeter: VoiceLevelMeter? = null
     private var recTicker: Job? = null
+    /** 是否在画中画模式（PiP 里不显示任何悬浮 UI）。 */
+    private var inPip by mutableStateOf(false)
+
+    /** 选文件上传（系统文件选择器，走 SAF，无需存储权限）。 */
+    private val uploadLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts
+            .OpenDocument()
+    ) { uri ->
+        if (uri != null) startUpload(uri)
+    }
 
     // ---- 文件面板
     private var filePath by mutableStateOf("")
@@ -309,7 +336,7 @@ class RemoteVideoActivity : ComponentActivity() {
         }
 
         setContent {
-            StxDeskTheme { BuildUi() }
+            StxDeskTheme(mode = themeMode, accent = accentColor) { BuildUi() }
         }
     }
 
@@ -344,10 +371,9 @@ class RemoteVideoActivity : ComponentActivity() {
         scope.launch {
             val s = runCatching { store.snapshot() }.getOrNull()
             if (s != null) {
-                if (s.lockLandscape) {
-                    requestedOrientation =
-                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                }
+                themeMode = s.theme
+                accentColor = s.accentColor
+                applyOrientation(s.orientation)
                 pendingMouseMode = s.mouseMode
                 pendingVideoPref = s.videoPref
                 remoteAudioOn = s.audioOn
@@ -370,6 +396,25 @@ class RemoteVideoActivity : ComponentActivity() {
                 @Suppress("UNUSED_EXPRESSION")
                 d
             }
+        }
+    }
+
+    /**
+     * 应用屏幕方向三态。
+     *
+     * auto      → SCREEN_ORIENTATION_FULL_SENSOR（横竖都跟随，含反向）
+     * landscape → SENSOR_LANDSCAPE（锁横屏，但仍支持左右翻转）
+     * portrait  → SENSOR_PORTRAIT（锁竖屏，支持上下翻转）
+     *
+     * ★ 不用 USER_LANDSCAPE / USER_PORTRAIT：
+     *   那两个在部分 ROM 上不响应设备翻转，
+     *   用户把手机转过来画面不跟着转，体验很差。
+     */
+    private fun applyOrientation(mode: String) {
+        requestedOrientation = when (mode) {
+            "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            else -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
         }
     }
 
@@ -647,6 +692,67 @@ class RemoteVideoActivity : ComponentActivity() {
         return super.onKeyUp(keyCode, event)
     }
 
+
+    // ============================================================ 画中画
+    /**
+     * 用户按 Home 时尝试进入 PiP。
+     *
+     * 为什么在 onUserLeaveHint 而不是 onPause：
+     *   onPause 在弹窗、切屏、息屏时都会触发，那些场景不该进 PiP。
+     *   onUserLeaveHint 只在「用户主动离开应用」时触发，语义正好。
+     */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (linkState == LinkState.CONNECTED) {
+            enterPip()
+        }
+    }
+
+    private fun enterPip() {
+        if (Build.VERSION.SDK_INT < 26) return
+        try {
+            // 进 PiP 前收起所有面板，否则小窗里全是按钮
+            showPowerPanel = false
+            showMonitorPanel = false
+            showFilePanel = false
+            showTerminal = false
+            showDevices = false
+            showToolPanel = false
+            showPanel = false
+            showTopBar = false
+
+            val (w, h) = rtc?.remoteSize() ?: (1920 to 1080)
+            val ratio = android.util.Rational(w, h)
+
+            val builder = android.app.PictureInPictureParams.Builder()
+                .setAspectRatio(ratio)
+            if (Build.VERSION.SDK_INT >= 31) {
+                builder.setSeamlessResizeEnabled(true)
+            }
+            enterPictureInPictureMode(builder.build())
+        } catch (e: Exception) {
+            // 部分 ROM（MIUI/EMUI）会拒绝，静默降级为普通后台
+            Log.w("stxdesk", "enterPip failed: ${e.message}")
+        }
+    }
+
+    /** PiP 里点击小窗 → 系统会调 onPictureInPictureUiStateChanged / 展开。 */
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: android.content.res.Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPip = isInPictureInPictureMode
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // 不在 PiP 且不在前台 → 用户真的走了，正常收尾（onDestroy 处理）
+        if (!inPip && isFinishing) {
+            // 保持原逻辑
+        }
+    }
+
     override fun onDestroy() {
         runCatching { unregisterReceiver(disconnectReceiver) }
         // ---- 工具资源清理
@@ -882,9 +988,12 @@ class RemoteVideoActivity : ComponentActivity() {
                 modifier = Modifier.fillMaxSize(),
             )
 
-            if (showTopBar) TopBar() else TopBarCollapsed()
+            if (!inPip) {
+                if (showTopBar) TopBar() else TopBarCollapsed()
+            }
 
-            if (linkState == LinkState.CONNECTED && showPanel && !isAnyPanelOpen()) {
+            if (!inPip && linkState == LinkState.CONNECTED &&
+                showPanel && !isAnyPanelOpen()) {
                 Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
                     FloatingRemotePanel(
                         layout = layout ?: defaultLayout(),
@@ -894,17 +1003,19 @@ class RemoteVideoActivity : ComponentActivity() {
                 }
             }
 
-            if (linkState == LinkState.CONNECTED && !isAnyPanelOpen()) {
+            if (!inPip && linkState == LinkState.CONNECTED &&
+                !isAnyPanelOpen()) {
                 Column(
                     Modifier.align(Alignment.CenterEnd).padding(end = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    CircleBtn("⏻") { toggle(PanelPower) }
-                    CircleBtn("🖥") { toggle(PanelMonitor) }
-                    CircleBtn("📁") { requestFileList("") }
-                    CircleBtn("⌨") { toggle(PanelTerminal) }
-                    CircleBtn("✂") { toggle(PanelTools) }
-                    CircleBtn("—") { showPanel = !showPanel }
+                    CircleBtn(Icons.Filled.PowerSettingsNew) { toggle(PanelPower) }
+                    CircleBtn(Icons.Filled.Monitor) { toggle(PanelMonitor) }
+                    CircleBtn(Icons.Filled.Folder) { requestFileList("") }
+                    CircleBtn(Icons.Filled.Terminal) { toggle(PanelTerminal) }
+                    CircleBtn(Icons.Filled.Build) { toggle(PanelTools) }
+                    CircleBtn(Icons.Filled.PictureInPictureAlt) { enterPip() }
+                    CircleBtn(Icons.Filled.MoreVert) { showPanel = !showPanel }
                 }
             }
 
@@ -943,7 +1054,7 @@ class RemoteVideoActivity : ComponentActivity() {
             }
 
             // ---- 录制红点
-            if (isRecording) {
+            if (isRecording && !inPip) {
                 Box(
                     Modifier
                         .align(Alignment.TopCenter)
@@ -1064,6 +1175,74 @@ class RemoteVideoActivity : ComponentActivity() {
         showPowerPanel || showMonitorPanel || showFilePanel ||
             showTerminal || showDevices
 
+
+    // ============================================================ 文件上传
+    /**
+     * 上传用户选中的文件。
+     *
+     * 流程
+     * ====
+     *   1. 从 content:// URI 读文件名与大小
+     *   2. 问被控端"准备接收"（file_op begin_upload）
+     *   3. 按 64KB 分块走 bulk 通道
+     *   4. 发 finish_upload，被控端做 .part → 正式文件 的原子替换
+     *
+     * 为什么用 SAF（OpenDocument）而不是读外部存储：
+     *   Android 10+ 分区存储后读别处文件要 MANAGE_EXTERNAL_STORAGE
+     *   （敏感权限，上架会被拒）。SAF 是官方推荐，零权限。
+     */
+    private fun pickFileToUpload() {
+        try {
+            uploadLauncher.launch(arrayOf("*/*"))
+        } catch (e: Exception) {
+            flash("无法打开文件选择器：${e.message}")
+        }
+    }
+
+    private fun startUpload(uri: android.net.Uri) {
+        val resolver = contentResolver
+        var name = "upload.bin"
+        var size = -1L
+        try {
+            resolver.query(uri, null, null, null, null)?.use { c ->
+                val nameIdx = c.getColumnIndex(
+                    android.provider.OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = c.getColumnIndex(
+                    android.provider.OpenableColumns.SIZE)
+                if (c.moveToFirst()) {
+                    if (nameIdx >= 0) name = c.getString(nameIdx) ?: name
+                    if (sizeIdx >= 0) size = c.getLong(sizeIdx)
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        flash("准备上传 ${name}${if (size > 0) "（${humanSize(size)}）" else ""}")
+
+        scope.launch(Dispatchers.IO) {
+            try {
+                val input = resolver.openInputStream(uri)
+                if (input == null) {
+                    withContext(Dispatchers.Main) { flash("无法读取文件") }
+                    return@launch
+                }
+                // 远端目标目录：用户当前浏览的目录，否则用桌面
+                val remoteDir = filePath.ifBlank { "" }
+                val ok = rtc?.uploadFile(input, name, size, remoteDir) ?: false
+                withContext(Dispatchers.Main) {
+                    flash(
+                        if (ok) "上传完成：$name"
+                        else "上传失败：$name（可能被控端拒绝或磁盘满）"
+                    )
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    flash("上传出错：${e.message}")
+                }
+            }
+        }
+    }
+
     private fun toggle(panel: Int) {
         showPowerPanel = false
         showMonitorPanel = false
@@ -1181,7 +1360,7 @@ class RemoteVideoActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun CircleBtn(glyph: String, onClick: () -> Unit) {
+    private fun CircleBtn(icon: ImageVector, onClick: () -> Unit) {
         Box(
             Modifier
                 .size(40.dp)
@@ -1189,7 +1368,8 @@ class RemoteVideoActivity : ComponentActivity() {
                 .clickable(onClick = onClick),
             contentAlignment = Alignment.Center,
         ) {
-            Text(glyph, color = Pal.TextPrimary, fontSize = 15.sp)
+            Icon(icon, null, tint = Pal.TextPrimary,
+                modifier = Modifier.size(17.dp))
         }
     }
 

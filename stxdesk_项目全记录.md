@@ -3786,3 +3786,447 @@ data class Settings(
 | APK 端文件上传 | ⏳ 后端完整，缺文件选择器 |
 | 单文件 `stxdesk-Setup.exe` | ⏳ 需要 7-Zip SFX |
 
+
+---
+
+## 附录 G：APK 六项增强与安装器方案对比（19:00 增量）
+
+> 本附录记录本轮「都做」的 6 项 APK 增强，以及单文件安装器
+> 卡在系统层之后的方案对比与最终选择。
+
+### G.1 去 Emoji 换 Material Icons
+
+**问题**：原来 UI 里大量用 emoji 当图标（⏻ 🖥 📁 ⌨ ✂ ⚙ ⚡ 📦 🖼 🎬 🎵 📕 📄 📊 📝）。
+
+三个实际危害：
+
+1. **字形不一致**：不同 ROM 的 emoji 字体不同，小米是彩色、
+   AOSP 是黑白、部分定制 ROM 会替换成自家风格。
+2. **基线不齐**：emoji 的 descent 比文字大，和 Text 并列时明显往下掉。
+3. **DPI 缩放糊**：emoji 是位图字体，高 DPI 屏上边缘发虚。
+
+**改造**：全部换成 `androidx.compose.material.icons` 的矢量图标。
+
+| 位置 | 原 emoji | 替换成 |
+|---|---|---|
+| 顶栏设置 | ⚙ | `Icons.Filled.Settings` |
+| Logo | 🖥 | `Icons.Filled.DesktopWindows` |
+| QuickTile 直连 | 🖥 | `Icons.Filled.WifiTethering` |
+| QuickTile 唤醒 | ⚡ | `Icons.Filled.Bolt` |
+| QuickTile 文件 | 📁 | `Icons.Filled.Folder` |
+| QuickTile 设置 | ⚙ | `Icons.Filled.Settings` |
+| 侧栏电源 | ⏻ | `Icons.Filled.PowerSettingsNew` |
+| 侧栏显示器 | 🖥 | `Icons.Filled.Monitor` |
+| 侧栏文件 | 📁 | `Icons.Filled.Folder` |
+| 侧栏终端 | ⌨ | `Icons.Filled.Terminal` |
+| 侧栏工具 | ✂ | `Icons.Filled.Build` |
+| 侧栏折叠 | — | `Icons.Filled.MoreVert` |
+| 设备行 | 🖥 | `Icons.Filled.Computer` |
+| 返回箭头 | ← | `Icons.AutoMirrored.Filled.ArrowBack` |
+| 终端提示符 | ❯ | `$`（ASCII，等宽字体更整齐） |
+
+文件类型图标（`FileBrowserPanel.fileGlyph`）：
+
+```kotlin
+private fun fileGlyph(ext: String): ImageVector = when (ext.lowercase()) {
+    "exe", "msi" -> Icons.Filled.Settings
+    "zip", "rar", "7z", "tar", "gz" -> Icons.Filled.FolderZip
+    "jpg", "jpeg", "png", "gif", "webp", "bmp" -> Icons.Filled.Image
+    "mp4", "mkv", "avi", "mov" -> Icons.Filled.Movie
+    "mp3", "wav", "flac", "m4a" -> Icons.Filled.AudioFile
+    "pdf" -> Icons.Filled.PictureAsPdf
+    "doc", "docx" -> Icons.Filled.Description
+    "xls", "xlsx", "csv" -> Icons.Filled.TableChart
+    "txt", "md", "log" -> Icons.Filled.Article
+    "py", "js", "kt", "java", "c", "cpp", "h", "ts" -> Icons.Filled.Code
+    else -> Icons.Filled.InsertDriveFile
+}
+```
+
+**注意点**：`fileGlyph` 的返回类型从 `String` 改成 `ImageVector` 后，
+调用点从 `Text(...)` 必须同步改成 `Icon(...)`，否则报
+`None of the following candidates is applicable`（Text 不接受 ImageVector）。
+
+注释里的 `→` `←` `★` 保留 —— 那是说明符号，不是 UI 元素，
+替换成代码反而破坏可读性。
+
+### G.2 主题切换（深色 / 浅色 / 跟随系统 + 自定义强调色）
+
+**难点**：现有代码有 200+ 处 `Pal.Root` / `Pal.TextPrimary` 这种直接引用。
+改成 `CompositionLocal` 要动全部调用点（`LocalPal.current.Root`），
+风险大、易错。
+
+**方案**：`Pal` 保持 object，但内部改成 Compose 状态。
+
+```kotlin
+object Pal {
+    // 内部可变状态（改这个会触发重组）
+    private var cur by mutableStateOf(DarkPalette)
+
+    // 对外 API 不变，调用点零改动
+    val Root: Color get() = cur.root
+    val TextPrimary: Color get() = cur.textPrimary
+    // ...
+
+    fun apply(mode: String, systemDark: Boolean = true) {
+        cur = when (mode) {
+            "light" -> LightPalette
+            "auto" -> if (systemDark) DarkPalette else LightPalette
+            else -> DarkPalette
+        }
+    }
+
+    fun applyAccent(argb: Int) {
+        cur = cur.copy(
+            accent = Color(argb),
+            accentDim = Color(darken(argb, 0.82f)),
+        )
+    }
+}
+```
+
+关键：`val Root: Color get() = cur.root` 这个 getter **读了 State**，
+所以任何读它的 Composable 都会自动订阅重组。
+
+**两套配色的设计取舍**：
+
+| | 深色 | 浅色 |
+|---|---|---|
+| 底色 | `#0E1116`（略偏蓝的近黑，不是纯黑） | `#F4F6F9` |
+| 卡片 | `#181D26`（比底色亮） | `#FFFFFF`（比底色亮） |
+| 边框 | `#2A3140` | `#DDE3EC`（更淡，否则整屏都是线） |
+| 主文字 | `#E6EDF7` | `#1A1D23`（深灰非纯黑） |
+| 强调 | `#2F81F7` | `#0969DA`（压深一档，白底上对比才够） |
+
+**为什么深色不用纯黑**：OLED 上 `#000` 对比度过高，长时间看文字容易疲劳。
+`#0E1116` 略偏蓝，叠半透明卡片时层次感也更自然。
+
+**7 种强调色**：默认蓝 / 青 / 绿 / 紫 / 橙 / 粉 / 红。
+用 `applyAccent()` 只换强调色，深浅底不变。
+
+**主题要在哪读**：
+
+```kotlin
+// MainActivity.kt
+private var themeMode by mutableStateOf("dark")
+private var accentColor by mutableStateOf(0)
+
+private fun refreshTheme() {
+    lifecycleScope.launch {
+        val s = runCatching { store.snapshot() }.getOrNull() ?: return@launch
+        themeMode = s.theme
+        accentColor = s.accentColor
+    }
+}
+
+override fun onResume() {
+    super.onResume()
+    refreshTheme()      // 从设置页返回立刻生效
+}
+```
+
+**踩过的坑**：`HomeScreen` 是 Activity 外部的顶层 Composable，
+访问不到 Activity 的 private 字段。一开始把读取写在 `HomeScreen` 里，
+编译报 `Unresolved reference: applyTheme`。正确做法是在 Activity 自己的
+`setContent` 作用域里读类字段。
+
+### G.3 屏幕方向三态
+
+原来只有「锁定横屏」开关，现在扩成 `auto / landscape / portrait`。
+
+```kotlin
+private fun applyOrientation(mode: String) {
+    requestedOrientation = when (mode) {
+        "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        "portrait"  -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        else        -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+    }
+}
+```
+
+**为什么不用 `USER_LANDSCAPE` / `USER_PORTRAIT`**：
+那两个在部分 ROM 上不响应设备翻转 —— 用户把手机转过来画面不跟着转，
+体验很差。`SENSOR_*` 仍允许左右/上下翻转。
+
+**向后兼容**：新增 `orientation: String` 字段，读取时若缺失则用旧的
+`lockLandscape: Boolean` 推断，老版本升级不会丢设置。
+
+### G.4 画中画（PiP）
+
+**定位**：PiP 里触摸事件全部失效（系统只保留少数按钮），
+所以它的用途是「**挂着看**」——切到别的应用，远控画面缩成小窗继续显示。
+要操作必须先点小窗回全屏。
+
+Manifest：
+
+```xml
+<activity
+    android:name=".ui.screen.RemoteVideoActivity"
+    android:exported="false"
+    android:screenOrientation="fullSensor"
+    android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|density|uiMode"
+    android:theme="@style/Theme.StxDesk.Fullscreen"
+    android:supportsPictureInPicture="true" />
+```
+
+**为什么在 `onUserLeaveHint` 而不是 `onPause`**：
+`onPause` 在弹窗、切屏、息屏时都触发，那些场景不该进 PiP。
+`onUserLeaveHint` 只在「用户主动离开应用」时触发，语义正好。
+
+```kotlin
+override fun onUserLeaveHint() {
+    super.onUserLeaveHint()
+    if (linkState == LinkState.CONNECTED) enterPip()
+}
+
+private fun enterPip() {
+    if (Build.VERSION.SDK_INT < 26) return
+    try {
+        // 进 PiP 前收起所有面板，否则小窗里全是按钮
+        showPowerPanel = false; showMonitorPanel = false
+        showFilePanel = false; showTerminal = false
+        showDevices = false; showToolPanel = false
+        showPanel = false; showTopBar = false
+
+        val (w, h) = rtc?.remoteSize() ?: (1920 to 1080)
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(w, h))
+        if (Build.VERSION.SDK_INT >= 31) builder.setSeamlessResizeEnabled(true)
+        enterPictureInPictureMode(builder.build())
+    } catch (e: Exception) {
+        // MIUI / EMUI 可能拒绝，静默降级为普通后台
+        Log.w("stxdesk", "enterPip failed: ${e.message}")
+    }
+}
+```
+
+PiP 中用 `inPip` 状态把顶栏、悬浮面板、录制红点全部隐藏。
+
+### G.5 文件上传（SAF + 64KB 分片）
+
+**后端的实际协议**（读 `filetransfer.py` 源码确认，不是猜的）：
+
+```
+控制帧（JSON → input 通道）：
+  {"type":"file","op":"put_begin","path":"C:\\full\\path","size":N}
+     → 回 {"op":"put_ready","handle":H}
+  {"type":"file","op":"put_end","handle":H}
+  {"type":"file","op":"cancel","handle":H}
+
+数据分片（二进制 → bulk 通道）：
+  [0]      MAGIC_FILE (0x01)
+  [1..2]   handle (uint16 LE)
+  [3..]    数据（最多 64KB）
+```
+
+**三个容易写错的地方**：
+
+| 项 | 错误写法 | 正确写法 |
+|---|---|---|
+| handle 字节数 | 4 字节 int32 | **1 字节 magic + 2 字节 uint16**（后端 `struct.unpack("<H", data[1:3])`） |
+| begin 参数 | `name` + `dir` 分开 | **完整 `path`**（后端 `_safe_path` 做越权校验） |
+| op 名 | `begin_upload` / `finish_upload` | **`put_begin` / `put_end` / `cancel`** |
+
+handle 写错时后端会 `sess is None → return`，表现为「传完没反应」，
+零报错、零日志。
+
+**APK 侧实现**：
+
+```kotlin
+// SAF 选文件，零权限（Android 10+ 分区存储后读别处需要
+// MANAGE_EXTERNAL_STORAGE，那是敏感权限，上架会被拒）
+private val uploadLauncher = registerForActivityResult(
+    ActivityResultContracts.OpenDocument()
+) { uri -> if (uri != null) startUpload(uri) }
+```
+
+分片发送要带背压：bulk 的 `bufferedAmount() > 1MB` 就等，
+否则撑爆 SCTP 发送缓冲，**连带键鼠通道一起卡住**。
+
+`awaitUploadHandle()` 轮询等后端回 `put_ready` 拿 handle（超时 5 秒）。
+
+### G.6 截屏与录屏
+
+见附录 F.1 / F.2，此处只补两个补充说明：
+
+**截屏为什么不能长期挂 sink**：
+两个 `VideoSink` 都会对同一个 `VideoFrame` 调 `release()`，
+第二个调用抛 `Frame is not owned`。必须「临时挂 → 抓一帧 → 立刻摘」。
+
+**录屏为什么不用 MediaProjection**：
+它录的是**整个手机屏幕**（含我们的悬浮按钮），而需求是「录远控画面」。
+用离屏 `EglRenderer` + `MediaRecorder` 只录视频流本身，且不需要授权弹窗。
+
+```kotlin
+val r = EglRenderer("stxdesk-rec")
+// init 的正确签名（从 AAR 里 javap 出来的）：
+//   init(EglBase.Context, int[] configAttributes, GlDrawer)
+r.init(eglContext, EglBase.CONFIG_RECORDABLE, GlRectDrawer())
+r.createEglSurface(recorder.surface)
+videoTrack.addSink(r)
+```
+
+`CONFIG_RECORDABLE` 让 EGL 表面能被 MediaRecorder 消费。
+`EglRenderer` 内部有帧引用计数，和 `SurfaceViewRenderer` 共存不冲突。
+
+### G.7 安装器方案对比（当前状态）
+
+这一节如实记录三次尝试与最终结论。
+
+#### 方案 A：Inno Setup（失败）
+
+**结果**：`ISCC` 编译成功，但生成的 `Setup.exe` **完全无法安装**。
+
+| 测试 | 结果 |
+|---|---|
+| `/VERYSILENT` | `rc=1`，不建目录，不生成日志 |
+| 带 UI 模式 | 进程卡住不退出 |
+| `/?` `/HELP` | 正常返回 |
+
+**最小复现**：只装 2KB `layout.json`、`PrivilegesRequired=lowest`、
+无任何 `[Code]` 逻辑的极简安装器 —— **同样失败**。
+
+**已排除**：脚本问题、权限、路径（`C:\` 和 `%TEMP%` 都试过）、
+包大小（2MB 最小包也失败）、杀软（Defender 服务未运行，无检测记录）。
+
+**教训**：`DefaultDirName={code:...}` 的钩子函数**绝不能做文件 IO**
+（`ForceDirectories` / `SaveStringToFile`）。一旦抛异常，整个 Setup
+会在初始化阶段静默退出，退出码 0、日志都不生成，极难排查。
+
+#### 方案 B：tkinter 单文件安装器（功能完整，但启动受限）
+
+**实现**：`installer/stxdesk_setup.py`（1192 行），参照
+`g/syrc_setup.py` 的架构，PyInstaller 打成单文件 exe 内嵌 payload。
+
+**功能全部实现并验证**：
+
+- 四态判定（全新安装 / 升级 / **修复安装** / 降级）
+- 设备号与 PIN 保留（备份 + 恢复 `data/config.json`）
+- 桌面快捷方式、开始菜单 3 项
+- 开机自启（`--tray --silent`）
+- 防火墙规则（非管理员时跳过并提示）
+- 注册到「应用和功能」+ 生成卸载器
+- 静默模式 `--silent --dir <path>`，支持环境变量
+  `STXDESK_SILENT` / `STXDESK_DIR`
+
+**修复的关键 bug**：
+
+| Bug | 现象 | 根因 | 修复 |
+|---|---|---|---|
+| 版本判断 | 同版本重装显示「0.1.0 → 0.1.0」 | 只判 `old_path is not None` 就进升级模式，没比版本号 | 四态判定 + `compare_ver()` 按数值逐段比 |
+| ctypes 缺失 | 双击报 `Could not create temporary directory!` | `hiddenimports` 漏了 `ctypes` / `ctypes.wintypes`，真实错误被 bootloader 掩盖 | 显式加 hidden-import |
+| `__future__` | `ModuleNotFoundError: No module named '__future__'` | 单文件打包后 `from __future__ import annotations` 失效 | 删掉该行 |
+| 路径 | 配置写到 `%LOCALAPPDATA%`，安装器的 `data\` 成摆设 | `config._data_dir()` 候选顺序里 `%LOCALAPPDATA%` 在前且一定可写 | 把 `<exe>/data` 提到优先级 0 |
+| 参数转发 | `install.cmd /SILENT -TargetDir X` 返回 0 但没装 | 中间变量 `%PS_ARGS%` 引号嵌套混乱 | 直接展开 `%*` |
+| 快捷方式 | 0 个，但无报错 | `WScript.Shell.CreateShortcut` 某些 Session 下 `Save()` 无效 | 每步 `Test-Path` 回写验证 |
+
+**无法绕过的限制**：
+
+同一个 exe 文件（SHA256 `F7C4D39AB1EDF679...` 完全一致）：
+
+| 位置 | 结果 |
+|---|---|
+| `%TEMP%\pyi-final\dist\direct.exe` | ✅ rc=0，解压 3173 文件，安装成功 |
+| 复制到 `D:\Desktop\sx\stxdesk\stxdesk-Setup.exe` | ❌ `Could not create temporary directory!` |
+| 复制到 `C:\` 根 | ❌ 同上（且复制被拒） |
+
+**已尝试全部手段**：`runtime_tmpdir` 指 D 盘、`TMP`/`TEMP` 环境变量、
+CWD 切换、spec vs 命令行、有无 icon、有无 excludes —— **全部无效**。
+
+这是这台机器上 PyInstaller bootloader 的系统层限制，与之前
+`%LOCALAPPDATA%` 写入被拒是同一类问题，具体机制未查明。
+
+#### 方案 C：双文件自解压（可用，已选定）
+
+**产物**（`dist-release/`）：
+
+| 文件 | 大小 | 作用 |
+|---|---|---|
+| `install.cmd` | 1 KB | 双击入口（GBK 编码，含 `chcp 65001`） |
+| `install.ps1` | 12 KB | 实际安装逻辑（UTF-8 BOM） |
+| `payload.zip` | 162.8 MB | 程序文件（3173 条目，已排除 `data/config.json`） |
+| `uninstall.cmd` | 1 KB | 卸载脚本 |
+
+**功能与方案 B 完全等价**：设备号保留、快捷方式、开始菜单、开机自启、
+防火墙、卸载项、升级判定全都有。
+
+**用法**：
+
+```powershell
+install.cmd                                    # 交互安装
+install.cmd /SILENT                            # 静默
+install.cmd /SILENT -TargetDir "E:\apps\stx"   # 指定目录
+```
+
+**实测结果**：安装 3174 文件，`data/config.json` 设备号保留
+（`013202925` 不变），桌面/开始菜单/自启/卸载项全部正常。
+
+#### 三方案对比与结论
+
+| | A. Inno Setup | B. tkinter 单文件 | C. 双文件自解压 |
+|---|---|---|---|
+| 安装功能 | 未实现 | ✅ 完整 | ✅ 完整 |
+| 本机可运行 | ❌ | ❌（仅 `%TEMP%` 下） | ✅ |
+| 分发形态 | 单 exe | 单 exe | 4 个文件（可打 zip） |
+| 体积 | 113.6 MB | 171.7 MB | 166 MB |
+| 可审计性 | 低（脚本内置） | 中 | **高**（ps1 明文可读） |
+| 维护成本 | 低 | 中 | 低 |
+
+**最终选择方案 C**：唯一在本机验证通过、且功能完整的方案。
+代价是分发时要给用户一个 zip（解压后双击 `install.cmd`），
+而不是单个 exe。
+
+**后续可选**：在能正常跑 PyInstaller 单文件的机器上，方案 B 的代码
+（`installer/stxdesk_setup.py`）无需改动即可打包成单 exe —— 代码是完整的，
+只是这台机器上 bootloader 起不来。
+
+### G.8 本轮新增/修改文件清单
+
+**APK**：
+
+| 文件 | 变化 |
+|---|---|
+| `ui/theme/Color.kt` | 重写：`Pal` 可变单例 + `DarkPalette`/`LightPalette` + `ACCENT_CHOICES` |
+| `ui/theme/Theme.kt` | 重写：支持 `mode` / `accent` 参数 + 浅色状态栏图标 |
+| `data/SettingsStore.kt` | 新增 `orientation` / `theme` / `accentColor` / `lanLossless` / `immersive` / `muteRemoteAudio` / `mouseSensitivity` 及 setter |
+| `data/DcProtocol.kt` | 新增 `S_LAN_LOSSLESS` / `S_MOUSE_SENSITIVITY` / `T_TALK` / `A_TALK_START` / `A_TALK_STOP` |
+| `capture/ScreenCapture.kt` | 新增：截屏 + 录屏 |
+| `audio/Talkback.kt` | 新增：按住说话 + 音量表 |
+| `ui/panel/ToolPanel.kt` | 新增：工具面板 + 对讲按钮 + 录制红点 |
+| `ui/screen/RemoteVideoActivity.kt` | 接入截屏/录屏/对讲/沉浸式/无损/PiP/上传/方向 |
+| `ui/screen/SettingsScreen.kt` | 新增主题、灵敏度、方向三态、沉浸式、无损、静音设置 |
+| `ui/MainActivity.kt` | 去 emoji、主题读取、方向三态 |
+| `webrtc/WebRtcManager.kt` | 新增 `uploadFile` / `sendTalk` / `remoteVideoTrack` / `setRemoteAudioEnabled` |
+| `ui/panel/FileBrowserPanel.kt` | `fileGlyph` 返回 `ImageVector` |
+| `AndroidManifest.xml` | `supportsPictureInPicture="true"` |
+
+**安装器**：
+
+| 文件 | 说明 |
+|---|---|
+| `installer/stxdesk_setup.py` | 新增：tkinter 单文件安装器（1192 行） |
+| `scripts/make_installer_exe.py` | 新增：打包脚本（命令行模式） |
+| `scripts/make_installer.py` | 新增：双文件方案生成器（当前主用） |
+
+### G.9 构建验证
+
+| 项 | 结果 |
+|---|---|
+| `compileDebugKotlin` | ✅ SUCCESSFUL |
+| `assembleRelease` | ✅ SUCCESSFUL（8m 41s） |
+| APK 体积 | **20.26 MB** |
+| 签名 | ✅ v2+v3，指纹 `bbb754cb...` 未变 |
+| 安装器（方案 C） | ✅ 安装 3174 文件，设备号保留 |
+
+**签名指纹未变很重要**：签名变了用户已装的版本无法覆盖升级，
+必须先卸载重装。指纹一致说明签名配置正确。
+
+### G.10 仍未完成
+
+| 项 | 状态 |
+|---|---|
+| 单文件 `stxdesk-Setup.exe` | ⏳ 代码完整，本机 bootloader 起不来（见 G.7） |
+| 内置 OkHttp 更新弹窗 | ⏳ 未做（`updater.py` 的后端已完整） |
+| 麦克风对讲的 PC 端播放 | ⏳ APK 侧发送已实现，EXE 侧需接 `pyaudiowpatch` |
+| 真机验证 | ⏳ 无 Android 设备，全部为编译级验证 |
+

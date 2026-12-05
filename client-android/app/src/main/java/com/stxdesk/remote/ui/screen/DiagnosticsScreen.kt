@@ -52,6 +52,7 @@ import com.stxdesk.remote.diagnostics.Diagnostics
 import com.stxdesk.remote.diagnostics.FixAction
 import com.stxdesk.remote.ui.theme.Pal
 import kotlinx.coroutines.launch
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 
 /**
  * APK 端自检与修复界面。

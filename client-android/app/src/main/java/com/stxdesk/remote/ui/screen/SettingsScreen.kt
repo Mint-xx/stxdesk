@@ -55,6 +55,11 @@ import com.stxdesk.remote.ui.fieldColors
 import com.stxdesk.remote.ui.theme.Pal
 import com.stxdesk.remote.ui.theme.StxDeskTheme
 import kotlinx.coroutines.launch
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.Icon
+import androidx.compose.foundation.shape.CircleShape
+import com.stxdesk.remote.ui.theme.ACCENT_CHOICES
 
 class SettingsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -110,8 +115,10 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("←", color = Pal.TextPrimary, fontSize = 20.sp,
-                modifier = Modifier.clickable(onClick = onBack).padding(8.dp))
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, null,
+                tint = Pal.TextPrimary,
+                modifier = Modifier.clickable(onClick = onBack)
+                    .padding(8.dp).size(20.dp))
             Text("设置", color = Pal.TextPrimary, fontSize = 19.sp,
                 fontWeight = FontWeight.Bold)
         }
@@ -327,15 +334,81 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
             }
         }
 
+        // ============ 外观主题
+        Section("外观主题") {
+            Text(
+                "深色适合暗环境（长时间看不刺眼），\n" +
+                    "浅色适合白天亮光下。自动跟随系统。",
+                color = Pal.TextSecondary, fontSize = 11.sp,
+            )
+            Spacer(Modifier.height(6.dp))
+            Segmented(
+                options = listOf(
+                    "dark" to "深色",
+                    "light" to "浅色",
+                    "auto" to "跟随系统",
+                ),
+                selected = s.theme,
+            ) { v ->
+                s = s.copy(theme = v)
+                scope.launch { store.setTheme(v) }
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Text("强调色", color = Pal.TextPrimary, fontSize = 12.sp)
+            Spacer(Modifier.height(7.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                ACCENT_CHOICES.forEach { (name, argb) ->
+                    val picked = (s.accentColor == argb)
+                    Box(
+                        Modifier
+                            .size(30.dp)
+                            .background(Color(argb), CircleShape)
+                            .then(
+                                if (picked) Modifier.border(
+                                    2.dp, Pal.TextPrimary, CircleShape)
+                                else Modifier
+                            )
+                            .clickable {
+                                s = s.copy(accentColor = argb)
+                                scope.launch { store.setAccentColor(argb) }
+                            },
+                    )
+                }
+            }
+            if (s.accentColor != 0) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "点「恢复默认」可回到主题自带色",
+                    color = Color(0xFF4A5568), fontSize = 10.sp,
+                )
+                Spacer(Modifier.height(6.dp))
+                ActionChip("恢复默认强调色", modifier = Modifier.fillMaxWidth()) {
+                    s = s.copy(accentColor = 0)
+                    scope.launch { store.setAccentColor(0) }
+                }
+            }
+        }
+
         // ============ 屏幕方向与显示
         Section("屏幕方向与显示") {
-            ToggleRow(
-                title = "锁定横屏",
-                subtitle = "横屏更适合看宽屏桌面",
-                checked = s.lockLandscape,
-            ) { on ->
-                s = s.copy(lockLandscape = on)
-                scope.launch { store.setLockLandscape(on) }
+            Text(
+                "自动：跟随手机传感器。\n" +
+                    "锁横屏：看宽屏桌面最舒服（推荐）。\n" +
+                    "锁竖屏：单手握持时方便，但桌面会被缩小。",
+                color = Pal.TextSecondary, fontSize = 11.sp,
+            )
+            Spacer(Modifier.height(6.dp))
+            Segmented(
+                options = listOf(
+                    "auto" to "自动",
+                    "landscape" to "锁横屏",
+                    "portrait" to "锁竖屏",
+                ),
+                selected = s.orientation,
+            ) { v ->
+                s = s.copy(orientation = v, lockLandscape = (v == "landscape"))
+                scope.launch { store.setOrientation(v) }
             }
             ToggleRow(
                 title = "沉浸式全屏",

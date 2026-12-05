@@ -163,7 +163,7 @@ fun TerminalPanel(
             items(lines) { line ->
                 Text(
                     when (line.kind) {
-                        TermLine.Kind.INPUT -> "❯ " + line.text
+                        TermLine.Kind.INPUT -> "$ " + line.text
                         else -> line.text
                     },
                     color = when (line.kind) {
@@ -189,7 +189,7 @@ fun TerminalPanel(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                "❯",
+                "$",
                 color = Pal.Accent, fontSize = 13.sp,
                 fontFamily = FontFamily.Monospace,
             )
