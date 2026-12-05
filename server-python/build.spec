@@ -57,6 +57,7 @@ hiddenimports = [
     "wol",
     "audio",
     "diagnostics",
+    "update_dialog",
     "updater",
     "ui_main",
     "window_lifecycle",
