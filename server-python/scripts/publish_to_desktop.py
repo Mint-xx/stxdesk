@@ -107,19 +107,16 @@ def main():
     log("")
     log("[1] 编译产物/")
 
-    # ---- APK（根目录 + 编译产物各一份）
+    # ---- APK（只放 编译产物/）
+    #
+    # 用户明确要求：根目录只放安装器 exe，方便每次直接拿最新的做实验。
+    # APK 放编译产物里就行。
     if APK_SRC.exists():
-        # 根目录：带版本号，方便区分
-        root_apk = NOTES / ("stxdesk-%s.apk" % VERSION)
-        archive_old(root_apk)
-        copy_if_changed(APK_SRC, root_apk)
-
-        # 编译产物：固定名
-        copy_if_changed(APK_SRC, BIN / "stxdesk.apk")
+        copy_if_changed(APK_SRC, BIN / ("stxdesk-v%s.apk" % VERSION))
     else:
         warn("APK 不存在：%s" % APK_SRC)
 
-    # ---- Setup.exe（已签名的那份）
+    # ---- Setup.exe
     setup_candidates = [
         DIST / "stxdesk-Setup.exe",
         ROOT / "server-python" / "build_setup" / "dist" / "stxdesk-Setup.exe",
@@ -132,14 +129,22 @@ def main():
             if old.stat().st_size != setup.stat().st_size:
                 archive_old(old)
         copy_if_changed(setup, BIN / "stxdesk-Setup.exe")
+
+        # ★ 根目录放一份带版本号的 —— 用户每次直接从这里拿最新安装器做实验
+        root_setup = NOTES / ("stxdesk-Setup-v%s.exe" % VERSION)
+        if not root_setup.exists():
+            copy_if_changed(setup, root_setup)
+        elif sha8(root_setup) != sha8(setup):
+            archive_old(root_setup)
+            copy_if_changed(setup, root_setup)
+        else:
+            log("  跳过（相同）：%s" % root_setup.name)
     else:
         warn("Setup.exe 不存在")
 
-    # ---- 安装引导（根目录 + 编译产物）
+    # ---- 安装引导（只放 编译产物/，根目录不放）
     guide = DIST / "安装引导.cmd"
     if guide.exists():
-        archive_old(NOTES / "安装引导.cmd")
-        copy_if_changed(guide, NOTES / "安装引导.cmd")
         copy_if_changed(guide, BIN / "安装引导.cmd")
 
     # ---- 其余配套
