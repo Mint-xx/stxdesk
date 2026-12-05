@@ -66,6 +66,11 @@
             android:supportsPictureInPicture="true" />
 
         <activity
+            android:name=".ui.screen.DiagnosticsActivity"
+            android:exported="false"
+            android:label="自检与修复" />
+
+        <activity
             android:name=".ui.screen.SettingsActivity"
             android:exported="false"
             android:theme="@style/Theme.StxDesk" />

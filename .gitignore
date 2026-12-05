@@ -62,3 +62,9 @@ build_setup/
 build_*/
 t1.exe
 direct-copy.exe
+
+# 签名私钥（绝不入库）
+certs/
+*.pfx
+rtmp/
+.installed_once

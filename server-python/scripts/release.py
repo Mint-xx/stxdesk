@@ -39,7 +39,7 @@ SITE = ROOT / "site"
 ANDROID = ROOT / "client-android"
 
 # 发布域名（自动更新清单里的下载地址）
-PUBLIC_BASE = "https://xiaoxue1.cc.cd/stxdesk"
+PUBLIC_BASE = "https://github.com/Mint-xx/stxdesk"
 
 
 def log(msg: str):

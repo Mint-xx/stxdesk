@@ -60,6 +60,12 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Icon
 import androidx.compose.foundation.shape.CircleShape
 import com.stxdesk.remote.ui.theme.ACCENT_CHOICES
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import android.os.Build
 
 class SettingsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -83,6 +89,18 @@ class SettingsActivity : ComponentActivity() {
 fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    // 权限请求：只用于「系统权限」区块。授权后通过 permTick 触发重组，
+    // 让「已授权 / 未授权」的状态立刻更新（否则要退出重进才变）。
+    var permTick by remember { mutableStateOf(0) }
+    val permLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        permTick++          // 强制重组，重新读权限状态
+    }
+    // 读一下，让编译器知道 permTick 被使用了
+    @Suppress("UNUSED_EXPRESSION")
+    permTick
     var s by remember { mutableStateOf(Settings()) }
     var loaded by remember { mutableStateOf(false) }
 
@@ -543,6 +561,76 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
             }
         }
 
+        // ============ 系统权限
+        Section("系统权限") {
+            Text(
+                "远控需要以下权限。缺任意一项都会导致「切后台就断」" +
+                    "或「看不到画面」。",
+                color = Pal.TextSecondary, fontSize = 11.sp,
+            )
+            Spacer(Modifier.height(8.dp))
+
+            // ---- 通知权限（Android 13+）
+            val notifyOk = if (Build.VERSION.SDK_INT < 33) true else
+                ContextCompat.checkSelfPermission(
+                    ctx, Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+            PermissionRow(
+                title = "通知权限",
+                ok = notifyOk,
+                why = "前台服务通知被丢弃会导致切后台 30 秒必断",
+                onFix = {
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        permLauncher.launch(
+                            Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                },
+            )
+
+            // ---- 麦克风（对讲）
+            val micOk = ContextCompat.checkSelfPermission(
+                ctx, Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            PermissionRow(
+                title = "麦克风",
+                ok = micOk,
+                why = "按住说话（对讲）需要；不给不影响看画面",
+                soft = true,
+                onFix = { permLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+            )
+
+            // ---- 电池优化豁免（Doze 会冻结后台）
+            val pm = ctx.getSystemService(android.content.Context.POWER_SERVICE)
+                as android.os.PowerManager
+            val battOk = pm.isIgnoringBatteryOptimizations(ctx.packageName)
+            PermissionRow(
+                title = "电池优化豁免",
+                ok = battOk,
+                why = "未豁免时 Doze 会冻结后台，几分钟后可能断连",
+                soft = true,
+                onFix = {
+                    runCatching {
+                        ctx.startActivity(
+                            android.content.Intent(
+                                android.provider.Settings
+                                    .ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+                            ).apply {
+                                data = android.net.Uri.parse(
+                                    "package:${ctx.packageName}")
+                                addFlags(
+                                    android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                            })
+                    }
+                },
+            )
+
+            Spacer(Modifier.height(10.dp))
+            BtnRow("打开完整自检") {
+                ctx.startActivity(
+                    android.content.Intent(ctx, DiagnosticsActivity::class.java))
+            }
+        }
+
         // ============ 关于
         Section("关于") {
             KeyValue("版本", "0.1.0")
@@ -838,5 +926,71 @@ private fun BtnRow(label: String, onClick: () -> Unit) {
         contentAlignment = Alignment.Center,
     ) {
         Text(label, color = Pal.TextPrimary, fontSize = 12.sp)
+    }
+}
+
+/**
+ * 权限状态行。
+ *
+ * @param ok   已授权
+ * @param soft true = 不影响核心功能（黄点 + 「建议」）
+ */
+@Composable
+private fun PermissionRow(
+    title: String,
+    ok: Boolean,
+    why: String,
+    soft: Boolean = false,
+    onFix: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth()
+            .background(Color(0xFF14181F), RoundedCornerShape(11.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Box(
+            Modifier
+                .padding(top = 4.dp)
+                .size(8.dp)
+                .background(
+                    if (ok) Pal.Ok else if (soft) Pal.Warn else Pal.Err,
+                    CircleShape,
+                )
+        )
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    title, color = Pal.TextPrimary, fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                if (!ok && soft) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "建议", color = Pal.Warn, fontSize = 9.sp,
+                        modifier = Modifier
+                            .background(Color(0x22D29922),
+                                RoundedCornerShape(6.dp))
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                }
+            }
+            Text(
+                why, color = Color(0xFF4A5568), fontSize = 10.sp,
+                lineHeight = 14.sp,
+            )
+        }
+        if (!ok) {
+            Spacer(Modifier.width(8.dp))
+            Box(
+                Modifier
+                    .background(Pal.Accent, RoundedCornerShape(8.dp))
+                    .clickable(onClick = onFix)
+                    .padding(horizontal = 11.dp, vertical = 6.dp),
+            ) {
+                Text("去授权", color = Color.White, fontSize = 11.sp)
+            }
+        }
     }
 }

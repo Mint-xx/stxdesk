@@ -248,7 +248,8 @@ def run_headless(port: int | None = None, seconds: float = 0):
 
 
 # ------------------------------------------------------------------ 主入口
-def run_gui(port: int | None = None, start_hidden: bool = False) -> int:
+def run_gui(port: int | None = None, start_hidden: bool = False,
+            silent: bool = False) -> int:
     from PyQt5.QtCore import Qt, QTimer
     from PyQt5.QtGui import QIcon
     from PyQt5.QtWidgets import QApplication, QSystemTrayIcon
@@ -320,30 +321,60 @@ def run_gui(port: int | None = None, start_hidden: bool = False) -> int:
         #   Qt 的 QMainWindow 默认 visible=False，但托盘起来之后如果有任何
         #   一次 show() 被间接触发（比如 error dialog 的父窗口），窗口就会
         #   冒出来。显式 hide() 才是确定行为。
-        log.info("starting minimized to tray")
-        win.hide()
-        # 首次启动给个气泡，让用户知道程序在哪儿
-        QTimer.singleShot(1200, lambda: (
-            life.tray.showMessage(
-                "stxdesk",
-                "已在后台运行，右键托盘图标可显示主界面。",
-                QSystemTrayIcon.Information, 3000,
-            ) if life.tray else None
-        ))
+        log.info("starting minimized to tray (silent=%s)", silent)
+
+        if silent:
+            # ★ --silent 要求「不弹托盘气泡」。
+            #   开机自启场景下用户本来就知道程序会起，
+            #   每次开机弹个气泡反而是骚扰。
+            #   直接 hide() 就行，托盘图标本身就在。
+            win.hide()
+        else:
+            # --tray（用户手动启动进托盘）才弹一次气泡，
+            # 告诉他程序在哪儿，否则会以为没启动成功。
+            win.hide()
+            QTimer.singleShot(1200, lambda: (
+                life.tray.showMessage(
+                    "stxdesk",
+                    "已在后台运行，右键托盘图标可显示主界面。",
+                    QSystemTrayIcon.Information, 3000,
+                ) if life.tray else None
+            ))
     else:
         win.show()
 
     # 5) 启动即静默检查更新（不阻塞界面）
+    #
+    # ★ 发现新版本后弹带进度条的对话框，不跳浏览器。
+    #   下载在工作线程里跑，进度通过 pyqtSignal 回主线程。
     def bg_update():
         try:
             import updater
             updater.cleanup_old()
             r = updater.auto_check(silent=True)
-            if r.get("ok") and r.get("has_update"):
-                win.sig_toast.emit(
-                    "ok", "发现新版本 %s，可在托盘菜单更新" % r.get("latest"))
+            if not (r.get("ok") and r.get("has_update")):
+                return
+            log.info("update available: %s -> %s",
+                     r.get("current"), r.get("latest"))
+            # 弹窗必须在主线程创建 → 用 QTimer.singleShot(0, ...) 回到主线程
+            QTimer.singleShot(0, lambda: _show_update_dialog(win, r))
         except Exception as e:
             log.debug("update check skipped: %s", e)
+
+    def _show_update_dialog(parent, info):
+        try:
+            from update_dialog import UpdateDialog
+            dlg = UpdateDialog(parent, info)
+            dlg.exec_()
+        except Exception as e:
+            log.warning("update dialog failed: %s", e)
+            # 兜底：至少告知用户
+            try:
+                parent.sig_toast.emit(
+                    "ok", "发现新版本 %s，请到 GitHub Releases 下载"
+                    % info.get("latest"))
+            except Exception:
+                pass
 
     QTimer.singleShot(3500, lambda: threading.Thread(
         target=bg_update, daemon=True, name="UpdateCheck").start())
@@ -489,7 +520,7 @@ def _main_impl():
     start_hidden = bool(args.tray or args.silent)
     try:
         _boot_trace("gui", hidden=start_hidden)
-        return run_gui(args.port, start_hidden)
+        return run_gui(args.port, start_hidden, silent=args.silent)
     except Exception as e:
         import traceback
         _boot_trace("gui_failed", error=str(e))

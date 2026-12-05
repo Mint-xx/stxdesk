@@ -297,7 +297,7 @@ fun HomeScreen(
                     value = host,
                     onValueChange = { host = it },
                     label = { Text("信令主机", fontSize = 11.sp) },
-                    placeholder = { Text("xiaoxue1.cc.cd", fontSize = 13.sp) },
+                    placeholder = { Text("填你的信令服务器域名", fontSize = 13.sp) },
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
                     colors = fieldColors(),
@@ -333,7 +333,7 @@ fun HomeScreen(
             Button(
                 onClick = {
                     val t = Target(
-                        host = host.ifBlank { "xiaoxue1.cc.cd" },
+                        host = host.ifBlank { "" },
                         port = port.toIntOrNull() ?: 443,
                         tls = tls,
                         deviceId = deviceId.trim(),
@@ -375,7 +375,7 @@ fun HomeScreen(
                     onConnect(
                         Target(
                             host = d.host.ifBlank {
-                                host.ifBlank { "xiaoxue1.cc.cd" }
+                                host.ifBlank { "" }
                             },
                             port = d.port,
                             tls = d.tls,
@@ -407,7 +407,7 @@ fun HomeScreen(
                             onConnect(
                                 Target(
                                     host = d.host.ifBlank {
-                                        host.ifBlank { "xiaoxue1.cc.cd" }
+                                        host.ifBlank { "" }
                                     },
                                     port = d.port,
                                     tls = d.tls,

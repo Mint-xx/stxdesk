@@ -231,17 +231,61 @@ def detect_installed() -> tuple[str | None, str]:
 
 def _make_lnk(lnk_path: str, target: str, args: str = "",
               desc: str = "", icon: str = "") -> bool:
-    """用 WScript.Shell 创建快捷方式。
+    """创建 .lnk 快捷方式，三级降级。
 
-    ★ 必须验证 Save() 真的落盘 —— COM 对象在某些 Session 下会
-      静默失败（返回成功但文件不存在）。
+    手册 3.7 的核心教训
+    ===================
+    COM 的 `WScript.Shell.Save()` 在某些 Session 下**静默失败** ——
+    返回成功但文件根本没生成。所以每条路径最后都必须
+    `os.path.exists(lnk_path)` 做真实校验。
+
+    三级降级：
+      ① VBS + wscript（最快，无进程开销，SYSm 用的这条）
+      ② PowerShell + WScript.Shell COM
+      ③ 都失败就返回 False，由调用方决定是否提示
+
+    ★ VBS 文件必须用 **mbcs**（中文系统 = GBK）编码。
+      用 UTF-8 写 VBS，wscript 按 ANSI 解析中文路径会乱码，
+      表现为「快捷方式创建了但名字是乱码」或直接失败。
     """
+    workdir = os.path.dirname(target)
+    ico = icon or target
+
+    # ---- ① VBS + wscript
+    vbs = None
     try:
-        import win32com.client  # noqa: F401  (pywin32 不一定装)
+        fd, vbs = tempfile.mkstemp(suffix=".vbs")
+        os.close(fd)
+        lines = [
+            'Set sh = CreateObject("WScript.Shell")',
+            'Set s = sh.CreateShortcut("%s")' % lnk_path,
+            's.TargetPath = "%s"' % target,
+            's.WorkingDirectory = "%s"' % workdir,
+            's.Description = "%s"' % desc,
+            's.IconLocation = "%s"' % ico,
+        ]
+        if args:
+            lines.append('s.Arguments = "%s"' % args)
+        lines.append("s.Save")
+        # ★ mbcs = 系统 ANSI 代码页（中文 Windows 即 GBK）
+        with open(vbs, "w", encoding="mbcs", errors="replace") as f:
+            f.write("\r\n".join(lines))
+        subprocess.run(["wscript.exe", "//Nologo", vbs],
+                       capture_output=True, timeout=15,
+                       creationflags=CREATE_NO_WINDOW)
+        if os.path.exists(lnk_path):
+            return True
     except Exception:
         pass
+    finally:
+        if vbs:
+            try:
+                os.remove(vbs)
+            except Exception:
+                pass
+
+    # ---- ② PowerShell COM
     try:
-        # 用 PowerShell 更稳（不依赖 pywin32）
         ps = (
             "$ws = New-Object -ComObject WScript.Shell; "
             "$sc = $ws.CreateShortcut('%s'); "
@@ -251,8 +295,7 @@ def _make_lnk(lnk_path: str, target: str, args: str = "",
             "$sc.WorkingDirectory = '%s'; "
             "$sc.IconLocation = '%s'; "
             "$sc.Save()"
-            % (lnk_path, target, args, desc,
-               os.path.dirname(target), icon or target)
+            % (lnk_path, target, args, desc, workdir, ico)
         )
         subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",

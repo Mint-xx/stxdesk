@@ -24,7 +24,7 @@ android {
         versionName = "0.1.0"
 
         // 默认信令地址，可在首页"高级设置"里覆盖（存 DataStore）
-        buildConfigField("String", "DEFAULT_SIGNAL_HOST", "\"xiaoxue1.cc.cd\"")
+        buildConfigField("String", "DEFAULT_SIGNAL_HOST", "\"\"")  // 空：必须由用户在设置页填写
         buildConfigField("boolean", "DEFAULT_SIGNAL_TLS", "true")
         buildConfigField("int", "DEFAULT_SIGNAL_PORT", "443")
 

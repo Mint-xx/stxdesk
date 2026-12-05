@@ -37,10 +37,18 @@ from pathlib import Path
 log = logging.getLogger("updater")
 
 # ---- 只允许从这些主机下载（防止被当成任意文件下载器）
-ALLOWED_HOSTS = ("xiaoxue1.cc.cd", "github.com", "objects.githubusercontent.com",
-                 "raw.githubusercontent.com")
+ALLOWED_HOSTS = (
+    # 只允许 GitHub 官方下载域。
+    # 旧主站已彻底移除（红线要求）。
+    "github.com",
+    "objects.githubusercontent.com",
+    "raw.githubusercontent.com",
+    "codeload.github.com",
+    "release-assets.githubusercontent.com",
+)
 
-DEFAULT_MANIFEST = "https://xiaoxue1.cc.cd/stxdesk/version.json"
+DEFAULT_MANIFEST = (
+    "https://github.com/Mint-xx/stxdesk/releases/latest/download/version.json")
 TIMEOUT = 15
 DETACHED_PROCESS = 0x00000008
 CREATE_NO_WINDOW = 0x08000000

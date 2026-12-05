@@ -716,14 +716,30 @@ class MainWindow(QMainWindow):
             import diagnostics
             try:
                 from config import CFG
-                diagnostics.fix_startup(True)
-                diagnostics.fix_firewall(int(CFG.get("port")))
-                r = diagnostics.run_all(int(CFG.get("port")),
-                                        include_firewall=True)
+                # ★ 用 auto_fix 而不是逐个调 fix_xxx：
+                #   auto_fix 会先自检 → 只修能修的（input/firewall/
+                #   startup/privacy）→ 再自检对比，返回 improved 差值。
+                #   逐个调会把不需要修的也跑一遍（比如每次都重写注册表），
+                #   而且拿不到"修好了几项"这个信息。
+                r = diagnostics.auto_fix(int(CFG.get("port")))
+                # auto_fix 返回 {"before","actions","after","improved","ok"}，
+                # UI 需要 after 的完整结构
+                after = r.get("after") or {}
+                full = diagnostics.run_all(int(CFG.get("port")),
+                                           include_firewall=True)
+                full["_fix"] = {
+                    "improved": r.get("improved", 0),
+                    "actions": [
+                        {"key": a.get("key"), "ok": a.get("ok"),
+                         "detail": a.get("detail", "")}
+                        for a in (r.get("actions") or [])
+                    ],
+                }
+                self.sig_diag.emit(full)
             except Exception as e:
                 r = {"ok": False, "failed": ["crash"], "total": 0,
                      "passed": 0, "results": {}, "error": str(e)}
-            self.sig_diag.emit(r)
+                self.sig_diag.emit(r)
 
         threading.Thread(target=work, daemon=True, name="Fix").start()
 
@@ -738,9 +754,20 @@ class MainWindow(QMainWindow):
             if w:
                 w.deleteLater()
 
-        NAMES = {"port": "信令端口", "input": "输入引擎", "screen": "屏幕捕获",
-                 "clipboard": "剪贴板", "startup": "开机自启",
-                 "firewall": "防火墙"}
+        # ★ 这里的 key 必须与 diagnostics.CHECKS 完全对应，
+        #   否则新增的检查项在 UI 上不显示（看起来「自检少了几项」）。
+        #   diagnostics.py 当前有 8 项：port/input/screen/firewall/
+        #   startup/encoder/privacy/disk。
+        NAMES = {
+            "port": "信令端口",
+            "input": "输入引擎",
+            "screen": "屏幕捕获",
+            "firewall": "防火墙",
+            "startup": "开机自启",
+            "encoder": "硬件编码",
+            "privacy": "隐私模式",
+            "disk": "数据目录",
+        }
         results = r.get("results") or {}
         for key, name in NAMES.items():
             v = results.get(key)
@@ -750,13 +777,20 @@ class MainWindow(QMainWindow):
             lay = QHBoxLayout(row)
             lay.setContentsMargins(0, 0, 0, 0)
             lay.setSpacing(8)
-            d = Dot(C_OK if v.get("ok") else C_ERR, 8)
+            ok = bool(v.get("ok"))
+            # 软失败（encoder / firewall）用黄色，不算错误
+            soft = bool(v.get("soft_ok")) or key == "firewall"
+            color = C_OK if ok else (C_WARN if soft else C_ERR)
+            d = Dot(color, 8)
             lay.addWidget(d)
             nl = QLabel(name)
             nl.setStyleSheet("font-size:12px;")
             nl.setFixedWidth(76)
             lay.addWidget(nl)
-            dl = QLabel(str(v.get("detail", ""))[:88])
+            detail = str(v.get("detail", ""))[:88]
+            if (not ok) and soft:
+                detail = detail[:78] + "（建议）"
+            dl = QLabel(detail)
             dl.setStyleSheet("color:%s;font-size:11px;" % C_DIM)
             dl.setWordWrap(False)
             lay.addWidget(dl, 1)
@@ -767,12 +801,28 @@ class MainWindow(QMainWindow):
 
         total = r.get("total", 0)
         passed = r.get("passed", 0)
+        hard = r.get("hard_fail") or []
+        fix = r.get("_fix") or {}
+        suffix = ""
+        if fix:
+            imp = fix.get("improved", 0)
+            done = len([a for a in (fix.get("actions") or [])
+                        if a.get("ok")])
+            suffix = "（修复 %d 项，改善 %d 项）" % (done, imp)
+
         if r.get("ok"):
-            self.lbl_diag_hint.setText("全部通过（%d/%d）" % (passed, total))
-        else:
-            bad = "、".join(NAMES.get(k, k) for k in (r.get("failed") or []))
             self.lbl_diag_hint.setText(
-                "通过 %d/%d，需要处理：%s" % (passed, total, bad))
+                "全部通过（%d/%d）· 耗时 %dms%s"
+                % (passed, total, r.get("elapsedMs", 0), suffix))
+        elif not hard:
+            self.lbl_diag_hint.setText(
+                "核心项全部通过（%d/%d）· 另有 %d 项建议优化%s"
+                % (passed, total, len(r.get("soft_fail") or []), suffix))
+        else:
+            bad = "、".join(NAMES.get(k, k) for k in hard)
+            self.lbl_diag_hint.setText(
+                "通过 %d/%d，需要处理：%s%s"
+                % (passed, total, bad, suffix or "（可点「一键修复」）"))
 
     # ------------------------------------------------------------ 状态刷新
     def _on_tick(self):

@@ -38,11 +38,11 @@ def chk(name, ok, detail=""):
 def test_connect_mode():
     print("\n--- 1. 连接模式（ID / IP 直连）---")
 
-    m_id = ConnectMode(mode=MODE_ID, host="xiaoxue1.cc.cd", port=443,
+    m_id = ConnectMode(mode=MODE_ID, host="example.com", port=443,
                        tls=True, device_id="080555765", pin="676713")
     chk("ID 模式 ice=all", m_id.ice_policy == ICE_ALL, m_id.ice_policy)
     chk("ID 模式 relayPolicy=all", m_id.relay_policy == "all")
-    chk("ID 模式 ws 地址", m_id.ws_url == "wss://xiaoxue1.cc.cd:443/ws",
+    chk("ID 模式 ws 地址", m_id.ws_url == "wss://example.com:443/ws",
         m_id.ws_url)
     chk("ID 模式 is_direct=False", not m_id.is_direct)
 
@@ -59,7 +59,7 @@ def test_connect_mode():
     chk("输入 IP → 建议直连", suggest_mode("192.168.1.5")["mode"] == MODE_DIRECT)
     chk("输入公网 IP → 建议直连", suggest_mode("1.2.3.4")["mode"] == MODE_DIRECT)
     chk("输入设备号 → 建议 ID", suggest_mode("080555765")["mode"] == MODE_ID)
-    chk("输入域名 → 建议 ID", suggest_mode("xiaoxue1.cc.cd")["mode"] == MODE_ID)
+    chk("输入域名 → 建议 ID", suggest_mode("example.com")["mode"] == MODE_ID)
     chk("局域网判定 192.168.x", is_lan_ip("192.168.1.5"))
     chk("局域网判定 10.x", is_lan_ip("10.0.0.1"))
     chk("公网判定 非局域网", not is_lan_ip("1.2.3.4"))
