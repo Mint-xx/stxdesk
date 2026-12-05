@@ -1,6 +1,7 @@
 package com.stxdesk.remote.ui.screen
 
 import android.annotation.SuppressLint
+import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -12,6 +13,8 @@ import android.os.Bundle
 import android.util.Log
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -47,6 +50,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.stxdesk.remote.data.Dc
+import com.stxdesk.remote.audio.Talkback
+import com.stxdesk.remote.audio.VoiceLevelMeter
+import com.stxdesk.remote.capture.ScreenCapture
 import com.stxdesk.remote.data.DeviceStore
 import com.stxdesk.remote.data.IceServer
 import com.stxdesk.remote.data.SettingsStore
@@ -61,6 +67,9 @@ import com.stxdesk.remote.signaling.SignalingClient
 import com.stxdesk.remote.ui.panel.DeviceListPanel
 import com.stxdesk.remote.ui.panel.FileBrowserPanel
 import com.stxdesk.remote.ui.panel.FloatingRemotePanel
+import com.stxdesk.remote.ui.panel.ToolPanel
+import com.stxdesk.remote.ui.panel.TalkButton
+import com.stxdesk.remote.ui.panel.RecordingBadge
 import com.stxdesk.remote.ui.panel.LayoutButton
 import com.stxdesk.remote.ui.panel.LayoutModel
 import com.stxdesk.remote.ui.panel.MonitorPanel
@@ -83,6 +92,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.webrtc.SurfaceViewRenderer
@@ -122,6 +132,7 @@ class RemoteVideoActivity : ComponentActivity() {
         private const val PanelPower = 1
         private const val PanelMonitor = 2
         private const val PanelTerminal = 3
+        private const val PanelTools = 4
 
         fun intent(ctx: Context, target: Target): Intent =
             Intent(ctx, RemoteVideoActivity::class.java).apply {
@@ -163,6 +174,24 @@ class RemoteVideoActivity : ComponentActivity() {
     private var monitors by mutableStateOf<List<Pair<Int, String>>>(emptyList())
     private var currentMonitor by mutableStateOf(0)
     private var remoteAudioOn by mutableStateOf(false)
+
+    // ---- 工具面板（截屏/录屏/静音/沉浸式/无损）
+    private var showToolPanel by mutableStateOf(false)
+    private var isRecording by mutableStateOf(false)
+    private var recElapsed by mutableStateOf(0L)
+    private var mutedRemote by mutableStateOf(false)
+    private var immersiveMode by mutableStateOf(true)
+    private var lossless by mutableStateOf(false)
+    private var toastText by mutableStateOf("")
+    private var talkActive by mutableStateOf(false)
+    private var talkLevel by mutableStateOf(0f)
+    /** 相对模式下的鼠标位移倍率（1.0 = 1:1）。 */
+    private var mouseSensitivity by mutableStateOf(1.0f)
+
+    private var screenshot: ScreenCapture? = null
+    private var recorder: ScreenCapture.Recorder? = null
+    private var voiceMeter: VoiceLevelMeter? = null
+    private var recTicker: Job? = null
 
     // ---- 文件面板
     private var filePath by mutableStateOf("")
@@ -322,6 +351,12 @@ class RemoteVideoActivity : ComponentActivity() {
                 pendingMouseMode = s.mouseMode
                 pendingVideoPref = s.videoPref
                 remoteAudioOn = s.audioOn
+                // ---- 工具类设置
+                mutedRemote = s.muteRemoteAudio
+                lossless = s.lanLossless
+                mouseSensitivity = s.mouseSensitivity
+                // 沉浸式要在 setContent 之后才能调，post 一下
+                window.decorView.post { applyImmersive(s.immersive) }
             }
             // DataStore 里的手势配置
             val g = runCatching { store.gestureConfig() }.getOrNull()
@@ -614,6 +649,14 @@ class RemoteVideoActivity : ComponentActivity() {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(disconnectReceiver) }
+        // ---- 工具资源清理
+        recTicker?.cancel()
+        runCatching { recorder?.stop() }
+        recorder = null
+        runCatching { voiceMeter?.stop() }
+        voiceMeter = null
+        runCatching { rtc?.talkback?.dispose() }
+
         signaling?.sendBye()
         signaling?.close()
         rtc?.detachRenderer()
@@ -621,6 +664,188 @@ class RemoteVideoActivity : ComponentActivity() {
         scope.cancel()
         ScreenKeepAliveService.stop(this)
         super.onDestroy()
+    }
+
+    // ============================================================ 工具功能
+    /**
+     * 应用沉浸式全屏。
+     *
+     * 为什么用 WindowInsetsController 而不是旧的
+     * SYSTEM_UI_FLAG_FULLSCREEN：
+     *   旧 flag 在 Android 11+ 已被标记为 deprecated，且与
+     *   WindowInsets 动画体系冲突，会出现"藏了状态栏但内容仍被
+     *   刘海挡住"的情况。新 API 是一等公民。
+     *
+     * BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE：用户从边缘滑入时
+     * 临时显示状态栏，几秒后自动隐藏 —— 这个是标准做法，
+     * 不给用户"被困住"的感觉。
+     */
+    private fun applyImmersive(on: Boolean) {
+        immersiveMode = on
+        if (Build.VERSION.SDK_INT >= 30) {
+            val ctl = window.insetsController ?: return
+            if (on) {
+                ctl.hide(WindowInsets.Type.statusBars() or
+                    WindowInsets.Type.navigationBars())
+                ctl.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            } else {
+                ctl.show(WindowInsets.Type.statusBars() or
+                    WindowInsets.Type.navigationBars())
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            if (on) {
+                window.decorView.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION)
+            } else {
+                window.decorView.systemUiVisibility =
+                    View.SYSTEM_UI_FLAG_VISIBLE
+            }
+        }
+        scope.launch { store?.setImmersive(on) }
+    }
+
+    /** 截屏：抓当前视频帧 → 存相册。 */
+    private fun doScreenshot() {
+        val cap = screenshot ?: ScreenCapture(applicationContext)
+            .also { screenshot = it }
+        val track = rtc?.remoteVideoTrack()
+        if (track == null) {
+            flash("画面尚未就绪")
+            return
+        }
+        val egl = rtc?.eglContext
+        if (egl == null) {
+            flash("渲染上下文未就绪")
+            return
+        }
+        flash("正在截屏…")
+        cap.captureFrame(track, egl) { bmp ->
+            runOnUiThread {
+                if (bmp == null) {
+                    flash("截屏失败（未取到画面）")
+                    return@runOnUiThread
+                }
+                // 优先存相册，失败退回应用目录
+                val uri = cap.saveToGallery(bmp)
+                if (uri != null) {
+                    cap.notifyMedia(uri)
+                    flash("已保存到相册 Pictures/stxdesk")
+                } else {
+                    val f = cap.saveToAppDir(bmp)
+                    flash(if (f != null) "已保存：${f.absolutePath}" else "保存失败")
+                }
+                bmp.recycle()
+            }
+        }
+    }
+
+    /** 录屏开关。 */
+    private fun toggleRecording() {
+        if (isRecording) {
+            recTicker?.cancel()
+            val f = recorder?.stop()
+            recorder = null
+            isRecording = false
+            flash(if (f != null) "录像已保存：${f.name}" else "录像已停止")
+            return
+        }
+        val track = rtc?.remoteVideoTrack()
+        val egl = rtc?.eglContext
+        if (track == null || egl == null) {
+            flash("画面尚未就绪，无法录制")
+            return
+        }
+        // 分辨率从视频轨拿；拿不到时用 1920x1080 兜底
+        val (w, h) = rtc?.remoteSize() ?: (1920 to 1080)
+        val r = ScreenCapture.Recorder(applicationContext, egl)
+        val ok = r.start(track, w, h, fps = 30, bitrate = 8_000_000)
+        if (!ok) {
+            flash("启动录制失败")
+            return
+        }
+        recorder = r
+        isRecording = true
+        recElapsed = 0L
+        flash("开始录制 ${w}x${h}")
+        recTicker = scope.launch {
+            while (isRecording) {
+                delay(1000)
+                recElapsed += 1
+            }
+        }
+    }
+
+    /** 静音 / 恢复远端声音。 */
+    private fun toggleMute() {
+        mutedRemote = !mutedRemote
+        rtc?.setRemoteAudioEnabled(!mutedRemote)
+        scope.launch { store?.setMuteRemoteAudio(mutedRemote) }
+        flash(if (mutedRemote) "远端声音已静音" else "远端声音已恢复")
+    }
+
+    /**
+     * 局域网无损模式。
+     *
+     * 只在 P2P 直连时生效 —— 走 TURN 中继时拉 32Mbps 会拖垮中继
+     * 且毫无收益（中继带宽通常就 2~5Mbps）。
+     */
+    private fun toggleLossless() {
+        lossless = !lossless
+        if (lossless && !isDirectLan) {
+            flash("当前非 P2P 直连，无损模式将在直连后生效")
+        } else {
+            flash(if (lossless) "无损画质已开启（最高 32Mbps）"
+            else "已恢复自适应码率")
+        }
+        rtc?.sendSetting(Dc.S_LAN_LOSSLESS, if (lossless) "on" else "off")
+        scope.launch { store?.setLanLossless(lossless) }
+    }
+
+    /** 按住说话：按下。 */
+    private fun talkDown() {
+        val tb = rtc?.talkback
+        if (tb == null) {
+            flash("对讲不可用（需先开启音频）")
+            return
+        }
+        if (!tb.hasPermission()) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 0x91)
+            return
+        }
+        if (!tb.pressDown()) return
+        talkActive = true
+        // 音量条
+        val vm = voiceMeter ?: VoiceLevelMeter(applicationContext)
+            .also { voiceMeter = it }
+        vm.onLevel = { lv -> runOnUiThread { talkLevel = lv } }
+        vm.start()
+        rtc?.sendTalk(Dc.A_TALK_START)
+    }
+
+    /** 按住说话：松开。 */
+    private fun talkUp() {
+        if (!talkActive) return
+        talkActive = false
+        talkLevel = 0f
+        rtc?.talkback?.release()
+        voiceMeter?.stop()
+        rtc?.sendTalk(Dc.A_TALK_STOP)
+    }
+
+    /** 轻提示（2 秒后自动消失）。 */
+    private fun flash(msg: String) {
+        toastText = msg
+        scope.launch {
+            delay(2200)
+            if (toastText == msg) toastText = ""
+        }
     }
 
     private fun finishSession() {
@@ -678,7 +903,68 @@ class RemoteVideoActivity : ComponentActivity() {
                     CircleBtn("🖥") { toggle(PanelMonitor) }
                     CircleBtn("📁") { requestFileList("") }
                     CircleBtn("⌨") { toggle(PanelTerminal) }
+                    CircleBtn("✂") { toggle(PanelTools) }
                     CircleBtn("—") { showPanel = !showPanel }
+                }
+            }
+
+            // ---- 工具面板
+            if (showToolPanel) {
+                CenterPanel {
+                    ToolPanel(
+                        recording = isRecording,
+                        muted = mutedRemote,
+                        immersive = immersiveMode,
+                        lossless = lossless,
+                        onScreenshot = { doScreenshot() },
+                        onToggleRecord = { toggleRecording() },
+                        onToggleMute = { toggleMute() },
+                        onToggleImmersive = { applyImmersive(!immersiveMode) },
+                        onToggleLossless = { toggleLossless() },
+                        onClose = { showToolPanel = false },
+                    )
+                }
+            }
+
+            // ---- 按住说话（右下角悬浮）
+            if (linkState == LinkState.CONNECTED && !isAnyPanelOpen()) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 16.dp, bottom = 108.dp),
+                ) {
+                    TalkButton(
+                        active = talkActive,
+                        level = talkLevel,
+                        onPress = { talkDown() },
+                        onRelease = { talkUp() },
+                    )
+                }
+            }
+
+            // ---- 录制红点
+            if (isRecording) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 54.dp),
+                ) {
+                    RecordingBadge(recElapsed)
+                }
+            }
+
+            // ---- 轻提示
+            if (toastText.isNotBlank()) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 190.dp)
+                        .background(Color(0xCC11161D), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        toastText, color = Pal.TextPrimary, fontSize = 11.5.sp,
+                    )
                 }
             }
 
@@ -784,10 +1070,12 @@ class RemoteVideoActivity : ComponentActivity() {
         showFilePanel = false
         showTerminal = false
         showDevices = false
+        showToolPanel = false
         when (panel) {
             PanelPower -> showPowerPanel = true
             PanelMonitor -> showMonitorPanel = true
             PanelTerminal -> showTerminal = true
+            PanelTools -> showToolPanel = true
             else -> Unit
         }
         activePanel = panel
@@ -1006,6 +1294,9 @@ class RemoteVideoActivity : ComponentActivity() {
         private var longPressFired = false
         private var maxPointers = 1
         private var gestureStartAt = 0L
+        /** 相对模式的上一帧坐标（算增量用）。 */
+        private var lastRx = 0f
+        private var lastRy = 0f
 
         private val moveIntervalMs = 33L
         private val tapSlopPx = 24f
@@ -1091,8 +1382,27 @@ class RemoteVideoActivity : ComponentActivity() {
                         if (now - lastMoveAt >= moveIntervalMs) {
                             lastMoveAt = now
                             val r = ratioOf(e.x, e.y)
-                            // ★ 二进制帧（6 字节），高频移动用
-                            rtc?.sendMouseBinary(r.first, r.second, Dc.A_MOVE)
+
+                            // ★ 相对模式要把灵敏度算进去：位移 × 倍率。
+                            //   绝对模式不缩放 —— 手指指哪就是哪。
+                            //
+                            //   增量直接用两次 ratioOf 的差 —— 它已经处理了
+                            //   letterbox 与缩放，不用再单独算一遍尺寸。
+                            val isRel = pendingMouseMode == Dc.COORD_REL
+                            if (isRel && mouseSensitivity != 1.0f) {
+                                val ddx = r.first - lastRx
+                                val ddy = r.second - lastRy
+                                rtc?.sendMouseBinary(
+                                    ddx * mouseSensitivity,
+                                    ddy * mouseSensitivity,
+                                    Dc.A_MOVE,
+                                    absolute = false,
+                                )
+                            } else {
+                                rtc?.sendMouseBinary(r.first, r.second, Dc.A_MOVE)
+                            }
+                            lastRx = r.first
+                            lastRy = r.second
                         }
                     }
                 }

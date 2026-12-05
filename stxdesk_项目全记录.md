@@ -10,7 +10,7 @@
 
 | 项 | 值 |
 |---|---|
-| 文档版本 | 2026-12-05 18:00（最终） |
+| 文档版本 | 2026-12-05 18:40（最终） |
 | 代码版本 | 见 `git log`（main） |
 | 发布版本 | v0.1.0（GitHub Releases） |
 | 仓库 | https://github.com/Mint-xx/stxdesk |
@@ -23,6 +23,7 @@
 | 11:08 | 主体完成（4 阶段 + 架构优化） | 正文 |
 | 14:00 | APK 域名自定义、主站改造、GitHub Releases、正式签名 | 附录 C |
 | 18:00 | 双端全链路自检、防爆破升级、安装器 | 附录 E |
+| 18:40 | APK 截屏/录屏/对讲/沉浸式/无损/灵敏度 | 附录 F |
 
 ---
 
@@ -42,6 +43,7 @@
 - [附录 C：发布链路与签名（14:00）](#附录-c发布链路与签名2026-12-05-下午增量)
 - [附录 D：常用命令速查](#附录-d常用命令速查2026-12-05-更新)
 - [**附录 E：全链路自检、防爆破与安装器（18:00）**](#附录-e全链路自检防爆破与安装器1800-增量)
+- [**附录 F：APK 高级功能（截屏/录屏/对讲/沉浸式/无损）**](#附录-fapk-高级功能截屏录屏对讲沉浸式无损)
 
 ---
 
@@ -3489,3 +3491,298 @@ python scripts\make_installer.py --no-exe                # 2) 重做 payload
 | 单文件 `stxdesk-Setup.exe` | ⏳ | 需要 7-Zip SFX；双文件方案已可用 |
 
 ---
+
+
+---
+
+## 附录 F：APK 高级功能（截屏/录屏/对讲/沉浸式/无损）
+
+> 2026-12-05 18:40 增量。这一批全部是 APK 端功能，EXE 端只加了协议字段。
+
+### F.1 截屏
+
+**技术难点**：`SurfaceViewRenderer` 已经是 `VideoSink`。
+想再抓一帧做 Bitmap，直觉做法是 `track.addSink(另一个sink)`。
+
+**但直接挂两个 sink 会崩**：两个 sink 都会对同一个 `VideoFrame`
+调用 `release()`，第二次抛 `Frame is not owned`。
+
+**正确做法**：临时挂 → 抓一帧 → 立刻摘。
+
+```kotlin
+val done = AtomicBoolean(false)
+val sink = object : VideoSink {
+    override fun onFrame(frame: VideoFrame) {
+        if (done.getAndSet(true)) {
+            frame.release()          // 已抓过，后续帧必须释放
+            return
+        }
+        try {
+            val i420 = frame.buffer.toI420()
+            if (i420 == null) { onResult(null); return }
+            onResult(i420ToBitmap(i420))
+            i420.release()
+        } finally {
+            frame.release()
+            track.removeSink(this)   // ★ 必须在 release 之后
+        }
+    }
+}
+track.addSink(sink)
+```
+
+**I420 → Bitmap 的两个坑**：
+
+1. **API 签名**：WebRTC SDK 的 `I420Buffer` **只有无参**
+   `dataY`/`dataU`/`dataV`（返回 ByteBuffer），没有
+   `getDataY(byte[], offset, stride)` 三参数重载。
+   按 C++ API 的直觉写会报
+   `Too many arguments for 'fun getDataY(): ByteBuffer!'`。
+
+2. **stride ≠ width**：解码器常做 16/32 字节对齐，必须按 `strideY`
+   逐行取。
+
+3. **参数类型用接口不用具体类**：`toI420()` 返回可空接口
+   `VideoFrame.I420Buffer?`，不是 `JavaI420Buffer`。硬解码器给的
+   可能是别的实现，强转会崩。
+
+**保存到相册**：MediaStore，Android 10+ 免权限。
+
+```kotlin
+put(MediaStore.Images.Media.RELATIVE_PATH,
+    "${Environment.DIRECTORY_PICTURES}/stxdesk")
+put(MediaStore.Images.Media.IS_PENDING, 1)   // 写完再置 0
+```
+
+`IS_PENDING=1` 让相册在写入期间看不到文件，避免用户看到半张图。
+
+### F.2 录屏
+
+**两条路线**：
+
+| 路线 | 优点 | 缺点 |
+|---|---|---|
+| A. `MediaProjection` | 官方支持 | 要系统授权弹窗；录整个手机屏幕（含我们的 UI） |
+| B. 离屏 `EglRenderer` + `MediaRecorder` | 只录视频流，不要授权 | 自己管 EGL 上下文 |
+
+**选 B**：需求是"录制远控画面"，不是"录手机屏幕"。
+录到自己的悬浮按钮是噪音。
+
+```kotlin
+val r = EglRenderer("stxdesk-rec")
+// ★ init 的正确签名（从 AAR 里 javap 出来的）：
+//    init(EglBase.Context, int[] configAttributes, GlDrawer)
+r.init(eglContext, EglBase.CONFIG_RECORDABLE, GlRectDrawer())
+r.createEglSurface(recorder.surface)
+videoTrack.addSink(r)
+```
+
+**必须用 `EglBase.CONFIG_RECORDABLE`**：这个 config 属性让 EGL 表面
+能被 MediaRecorder 消费，用默认 config 在 `createEglSurface` 时失败。
+
+**分辨率必须偶数**：H.264 要求，`(width / 2) * 2`。
+
+**与 SurfaceViewRenderer 共存**：`EglRenderer` 内部有帧引用计数，
+两个 renderer 各消费一次不冲突 —— 这与"两个裸 VideoSink"不同。
+
+### F.3 按住说话
+
+**为什么走 WebRTC 音频轨而不是 DataChannel**：
+
+| 方案 | 问题 |
+|---|---|
+| DataChannel 传 PCM | 抢视频带宽（SCTP 与 RTP 共享拥塞窗口）；无抖动缓冲；无回声消除，外放会啸叫 |
+| **WebRTC 音频轨** | OPUS + 抖动缓冲 + FEC + AEC + NS + AGC，全部免费 |
+
+**核心只需 4 行** —— 采集由 SDK 的 `AudioDeviceModule` 内部完成：
+
+```kotlin
+val constraints = MediaConstraints().apply {
+    mandatory.add(KeyValuePair("googEchoCancellation", "true"))
+    mandatory.add(KeyValuePair("googNoiseSuppression", "true"))
+    mandatory.add(KeyValuePair("googAutoGainControl", "true"))
+}
+val src = factory.createAudioSource(constraints)
+val track = factory.createAudioTrack("stxdesk-talk", src)
+track.setEnabled(false)          // 默认静音，按住才开
+```
+
+**关键：transceiver 方向必须是 `SEND_RECV`**：
+
+```kotlin
+pc.addTransceiver(MEDIA_TYPE_AUDIO,
+    RtpTransceiverInit(RtpTransceiverDirection.SEND_RECV))
+```
+
+用 `RECV_ONLY` 的话 offer 里没有 `a=sendrecv`，被控端不会建立
+上行音频，按住说话无声。
+
+**DataChannel 只传开关**（两个瞬间事件）：
+
+```kotlin
+{"type":"talk","action":"start"}  /  {"type":"talk","action":"stop"}
+```
+
+**音量指示**：`AudioSource` 不暴露音量，单独起一路 `AudioRecord`
+算 RMS，只在按住期间跑：
+
+```kotlin
+val level = (log10(rms.coerceAtLeast(0.0001)) + 4) / 4   // 对数映射
+```
+
+对数是因为人耳是感知对数刻度的。
+
+### F.4 沉浸式全屏
+
+**为什么用 `WindowInsetsController` 而不是旧 flag**：
+`SYSTEM_UI_FLAG_FULLSCREEN` 在 Android 11+ 已 deprecated，
+且与 WindowInsets 动画体系冲突，会出现"藏了状态栏但内容仍被刘海挡住"。
+
+```kotlin
+if (Build.VERSION.SDK_INT >= 30) {
+    window.insetsController?.apply {
+        hide(WindowInsets.Type.statusBars() or
+             WindowInsets.Type.navigationBars())
+        systemBarsBehavior =
+            WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    }
+} else {
+    window.decorView.systemUiVisibility = (
+        View.SYSTEM_UI_FLAG_FULLSCREEN or
+        View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+        View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or ...)
+}
+```
+
+`BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE`：用户从边缘滑入时临时显示，
+几秒后自动隐藏。不给用户"被困住"的感觉。
+
+### F.5 局域网无损模式
+
+```python
+# dcproto.py（EXE）
+S_LAN_LOSSLESS = "lan_lossless"
+LAN_LOSSLESS_PROFILE = {"fps": 60, "maxWidth": 0, "bitrateKbps": 32000}
+```
+
+**只在 P2P 直连时生效**：走 TURN 中继时拉 32Mbps 会拖垮中继，
+而且毫无收益（中继带宽通常 2~5Mbps）。
+
+```kotlin
+if (lossless && !isDirectLan) {
+    flash("当前非 P2P 直连，无损模式将在直连后生效")
+}
+rtc?.sendSetting(Dc.S_LAN_LOSSLESS, if (lossless) "on" else "off")
+```
+
+`maxWidth = 0` 表示不降采样 —— 保留原始分辨率。
+普通模式在 1920 封顶，无损模式不封顶，这是"无损"的核心。
+
+### F.6 鼠标灵敏度
+
+只对相对模式生效：
+
+```kotlin
+val isRel = pendingMouseMode == Dc.COORD_REL
+if (isRel && mouseSensitivity != 1.0f) {
+    val ddx = r.first - lastRx        // 两次 ratioOf 的差
+    val ddy = r.second - lastRy
+    rtc?.sendMouseBinary(ddx * mouseSensitivity, ddy * mouseSensitivity,
+                         Dc.A_MOVE, absolute = false)
+}
+lastRx = r.first
+lastRy = r.second
+```
+
+**绝对模式不缩放**：手指指哪就是哪，缩放会让人觉得"点不准"。
+
+**增量用两次 `ratioOf` 的差**，不自己算尺寸 —— `ratioOf` 已经
+处理了 letterbox 与缩放，复用它的结果最不容易出错。
+
+范围 0.3 ~ 3.0，26 档（0.1 步进）。
+
+### F.7 工具面板 UI（ToolPanel.kt）
+
+**为什么不塞进右侧那排 CircleBtn**：
+那排已有 5 个（电源/显示器/文件/终端/折叠），再加 5 个就是 10 个，
+竖屏高度不够，误触率飙升。
+
+这 5 个（截屏/录屏/静音/沉浸式/无损）是"低频但重要"，
+收进一个面板，点开做一件事，做完关掉。
+
+**按住说话按钮用 `detectTapGestures(onPress)`**，不用 `clickable`：
+
+```kotlin
+detectTapGestures(
+    onPress = {
+        onPress()
+        tryAwaitRelease()     // 挂起直到松开或被取消
+        onRelease()
+    },
+)
+```
+
+`clickable` 只有"点击完成"事件，拿不到按下与松开的中间态。
+对讲必须精确知道"按住多久"。
+
+### F.8 本轮踩的 5 个坑
+
+| # | 报错 | 根因 | 修复 |
+|---|---|---|---|
+| 27 | `Too many arguments for 'fun getDataY(): ByteBuffer!'` | I420Buffer 只有无参 `dataY` 属性 | 改成 `buffer.dataY.get(bytes, 0, size)` |
+| 28 | `Argument type mismatch: I420Buffer? but JavaI420Buffer expected` | `toI420()` 返回可空接口 | 参数类型改 `VideoFrame.I420Buffer`，加 null 检查 |
+| 29 | `None of the following candidates is applicable: fun init(...)` | `EglRenderer.init` 有 4 个重载 | `javap` dump AAR 确认签名 |
+| 30 | `Unresolved reference 'sendBroadcast'` | 类里没拿 context | `ctx.sendBroadcast(...)` |
+| 31 | `Accidental override: setImmersive(Z)V` | 字段名 `immersive` 与 `store.setImmersive()` 的 JVM 签名冲突 | 字段改名 `immersiveMode` |
+
+**第 29 条的排查方法值得记住**：
+
+```powershell
+$tmp = "$env:TEMP\webrtc-aar"
+Copy-Item <aar路径> "$tmp\w.zip"
+Expand-Archive "$tmp\w.zip" -DestinationPath $tmp
+javap -classpath "$tmp\classes.jar" org.webrtc.EglRenderer
+```
+
+比猜、比查文档、比翻 StackOverflow 都快。
+
+### F.9 Settings 新增字段
+
+```kotlin
+data class Settings(
+    ...
+    val mouseSensitivity: Float = 1.0f,    // 0.3 ~ 3.0
+    val lanLossless: Boolean = false,
+    val immersive: Boolean = true,
+    val theme: String = "dark",            // 预留
+    val muteRemoteAudio: Boolean = false,
+    ...
+)
+```
+
+对应 setter：`setMouseSensitivity` / `setLanLossless` / `setImmersive` /
+`setTheme` / `setMuteRemoteAudio`。
+
+### F.10 构建验证
+
+| 项 | 结果 |
+|---|---|
+| `compileDebugKotlin` | ✅ SUCCESSFUL |
+| `assembleRelease` | ✅ SUCCESSFUL（8m 36s） |
+| APK 体积 | 20.24 MB（与上一版基本一致，新代码没引入大依赖） |
+| 签名 | ✅ v2+v3，指纹 `bbb754cb...` 未变（升级不会冲突） |
+
+**指纹未变很重要**：签名变了用户已装的版本无法覆盖升级，必须先卸载。
+
+### F.11 仍未实现
+
+| 项 | 状态 |
+|---|---|
+| 去 Emoji 换 Material Icons | ⏳ CircleBtn 仍用 emoji（⏻🖥📁⌨✂） |
+| 主题切换（深/浅/自定义） | ⏳ `theme` 字段已存，Theme.kt 未接 |
+| 画中画 PiP | ⏳ 需要 `PictureInPictureParams` |
+| 内置 OkHttp 更新弹窗 | ⏳ 未做 |
+| 屏幕方向三态 | ⏳ 当前只有"锁定横屏"，缺"锁定竖屏/自动" |
+| APK 端文件上传 | ⏳ 后端完整，缺文件选择器 |
+| 单文件 `stxdesk-Setup.exe` | ⏳ 需要 7-Zip SFX |
+

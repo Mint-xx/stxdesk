@@ -143,6 +143,9 @@ class WebRtcManager(
     private var pc: PeerConnection? = null
     private var videoTrack: VideoTrack? = null
     private var audioTrack: AudioTrack? = null
+    /** 按住说话的麦克风采集（延迟创建，只在需要时占麦克风）。 */
+    var talkback: com.stxdesk.remote.audio.Talkback? = null
+        private set
     private var renderer: SurfaceViewRenderer? = null
     private var rendererInited = false
 
@@ -157,6 +160,40 @@ class WebRtcManager(
 
     private val eglBase: EglBase by lazy { EglBase.create() }
     val eglContext: EglBase.Context get() = eglBase.eglBaseContext
+
+    // ---------------------------------------------------------- 工具功能访问器
+    /** 远端视频轨（截屏/录屏用）。 */
+    fun remoteVideoTrack(): VideoTrack? = videoTrack
+
+    /** 远端画面分辨率（录制时定 MediaRecorder 尺寸）。 */
+    fun remoteSize(): Pair<Int, Int>? {
+        val s = lastInboundSize ?: return null
+        return if (s.first > 0 && s.second > 0) s else null
+    }
+
+    /** 静音/恢复远端声音（不动接收轨，只是不播放）。 */
+    fun setRemoteAudioEnabled(on: Boolean) {
+        runCatching { audioTrack?.setEnabled(on) }
+    }
+
+    /** 按住说话控制帧（走 input 通道，不占视频带宽）。 */
+    fun sendTalk(action: String): Boolean {
+        val payload = org.json.JSONObject().apply {
+            put("type", "talk")
+            put("action", action)
+        }.toString()
+        return try {
+            channels[DC_INPUT]?.send(DataChannel.Buffer(
+                java.nio.ByteBuffer.wrap(payload.toByteArray()), false))
+            true
+        } catch (e: Exception) {
+            log("sendTalk failed: ${e.message}")
+            false
+        }
+    }
+
+    /** 最近一帧的远端分辨率（attachRemoteVideo 里更新）。 */
+    private var lastInboundSize: Pair<Int, Int>? = null
 
     private val statsRunning = AtomicBoolean(false)
     private var statsJob: Job? = null
@@ -313,13 +350,31 @@ class WebRtcManager(
             RtpTransceiver.RtpTransceiverInit(
                 RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
         )
-        // 音频：只收
+        // 音频：收 + 发（发用于按住说话）
         if (wantAudio) {
             pc?.addTransceiver(
                 MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO,
                 RtpTransceiver.RtpTransceiverInit(
-                    RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
+                    RtpTransceiver.RtpTransceiverDirection.SEND_RECV)
             )
+            // ---- 按住说话的发送轨
+            //   ★ 必须用 SEND_RECV 而不是 RECV_ONLY，否则 offer 里
+            //     没有 a=sendrecv，被控端不会为我们建立上行音频。
+            try {
+                val tb: com.stxdesk.remote.audio.Talkback =
+                    talkback ?: com.stxdesk.remote.audio.Talkback(context)
+                        .also { talkback = it }
+                val f = factory
+                if (f != null) {
+                    val tr = tb.createTrack(f)
+                    if (tr != null) {
+                        pc?.addTrack(tr)
+                        log("talkback track added")
+                    }
+                }
+            } catch (e: Exception) {
+                log("talkback track failed: ${e.message}")
+            }
         }
 
         // 三条通道由控制端创建

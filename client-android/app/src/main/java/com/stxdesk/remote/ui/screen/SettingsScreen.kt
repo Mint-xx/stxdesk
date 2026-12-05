@@ -23,6 +23,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -263,6 +265,36 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
                 s = s.copy(mouseMode = v)
                 scope.launch { store.setMouseMode(v) }
             }
+
+            // ---- 灵敏度（只对相对模式有意义）
+            if (s.mouseMode == Dc.COORD_REL) {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    "灵敏度  ${"%.1f".format(s.mouseSensitivity)}×",
+                    color = Pal.TextPrimary, fontSize = 12.sp,
+                )
+                Text(
+                    "小于 1 更精细（适合点小按钮），大于 1 更省力" +
+                        "（适合跨屏移动）。",
+                    color = Color(0xFF4A5568), fontSize = 10.sp,
+                )
+                Spacer(Modifier.height(6.dp))
+                Slider(
+                    value = s.mouseSensitivity,
+                    onValueChange = { v ->
+                        s = s.copy(mouseSensitivity = v)
+                        scope.launch { store.setMouseSensitivity(v) }
+                    },
+                    valueRange = 0.3f..3.0f,
+                    steps = 26,
+                    colors = SliderDefaults.colors(
+                        thumbColor = Pal.Accent,
+                        activeTrackColor = Pal.Accent,
+                        inactiveTrackColor = Color(0xFF232A35),
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
 
         // ============ 画面偏好
@@ -295,8 +327,8 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
             }
         }
 
-        // ============ 屏幕方向
-        Section("屏幕方向") {
+        // ============ 屏幕方向与显示
+        Section("屏幕方向与显示") {
             ToggleRow(
                 title = "锁定横屏",
                 subtitle = "横屏更适合看宽屏桌面",
@@ -304,6 +336,32 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
             ) { on ->
                 s = s.copy(lockLandscape = on)
                 scope.launch { store.setLockLandscape(on) }
+            }
+            ToggleRow(
+                title = "沉浸式全屏",
+                subtitle = "隐藏状态栏与导航栏，画面边缘到边缘。\n" +
+                    "从屏幕边缘滑入可临时呼出。",
+                checked = s.immersive,
+            ) { on ->
+                s = s.copy(immersive = on)
+                scope.launch { store.setImmersive(on) }
+            }
+            ToggleRow(
+                title = "局域网无损画质",
+                subtitle = "P2P 直连时码率拉到 32Mbps、不降采样。\n" +
+                    "仅在同网段直连时生效，走中继时自动忽略。",
+                checked = s.lanLossless,
+            ) { on ->
+                s = s.copy(lanLossless = on)
+                scope.launch { store.setLanLossless(on) }
+            }
+            ToggleRow(
+                title = "静音远端声音",
+                subtitle = "保持音频轨道但不出声",
+                checked = s.muteRemoteAudio,
+            ) { on ->
+                s = s.copy(muteRemoteAudio = on)
+                scope.launch { store.setMuteRemoteAudio(on) }
             }
         }
 
