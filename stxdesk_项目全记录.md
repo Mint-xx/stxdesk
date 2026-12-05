@@ -1,8 +1,25 @@
 # stxdesk 项目全记录
 
-> 生成时间：2026-12-05
+> 生成时间：2026-12-05（14:00 更新）
 > 项目路径：`D:\Desktop\sx\stxdesk\`
 > 本文档记录从零开发到可运行产物的**全部过程、决策、踩坑与修复**。
+
+---
+
+## 版本与状态
+
+| 项 | 值 |
+|---|---|
+| 文档版本 | 2026-12-05 14:00 |
+| 代码版本 | `b2a69eb`（main） |
+| 发布版本 | v0.1.0（GitHub Releases） |
+| 仓库 | https://github.com/Mint-xx/stxdesk |
+| 发布地址 | https://github.com/Mint-xx/stxdesk/releases/tag/v0.1.0 |
+
+**14:00 增量**（本次补充，详见附录 C）：
+APK 自定义域名 + 服务器配置弹窗、主站 stxdesk 卡片 + 工具箱合并、
+GitHub Releases 下载通道（解决 Cloudflare 下载慢）、
+正式签名（APK 43.4 MB → 20.2 MB）、4 个新 bug 修复。
 
 ---
 
@@ -17,6 +34,10 @@
 - [六、功能细节清单（文件+函数级）](#六功能细节清单文件函数级)
 - [七、打包与部署指南](#七打包与部署指南)
 - [八、自检清单](#八自检清单)
+- [附录 A：文件清单](#附录-a文件清单)
+- [附录 B：环境事实](#附录-b环境事实)
+- [**附录 C：发布链路与签名（14:00 增量）**](#附录-c发布链路与签名2026-12-05-下午增量)
+- [**附录 D：常用命令速查**](#附录-d常用命令速查2026-12-05-更新)
 
 ---
 
@@ -51,7 +72,13 @@
 | 架构优化策略 | ✅ | `selftest_optimizations.py` | 92/92 |
 | 终端链路 | ✅ | `selftest_terminal.py` | 25/25 |
 | EXE 打包启动 | ✅ | 实跑 `/health` | 200，设备号持久 |
-| APK 构建 | ✅ | `gradle assembleDebug` | 43.43MB |
+| APK 构建 | ✅ | `gradle assembleRelease` | **20.2 MB（已签名）** |
+| **APK 自定义域名** | ✅ | 编译通过 | 本轮新增 |
+| **服务器配置弹窗** | ✅ | 编译通过 | 本轮新增 |
+| **主站 stxdesk 卡片** | ✅ | 浏览器实测 | 本轮新增 |
+| **工具箱合并** | ✅ | 浏览器实测 | 本轮新增 |
+| **GitHub Releases 发布** | ✅ | curl 实测 3 条直链 200 | 本轮新增 |
+| **正式签名** | ✅ | `apksigner verify` | v2+v3 通过 |
 | 硬件编码 | ⚠️ 代码完整 | 本机无 ffmpeg | **未验证** |
 | 音频传输 | ⚠️ 代码完整 | 本机无 pyaudiowpatch | **未验证** |
 | APK 真机运行 | ⚠️ 编译通过 | 无设备 | **未验证** |
@@ -2376,7 +2403,559 @@ stxdesk_项目全记录.md           本文档
 | WebRTC SDK | `io.github.webrtc-sdk:android:125.6422.03` |
 | Compose BOM | 2024.09.03 |
 | 现有 Cloudflare Tunnel | `mytunnel` / `xiaoxue1.cc.cd`（信令复用） |
+| GitHub 账号 | `Mint-xx` |
+| 发布仓库 | `Mint-xx/stxdesk`（public） |
 
 ---
 
-**文档结束。**
+## 附录 C：发布链路与签名（2026-12-05 下午增量）
+
+> 本章记录视角校准后的全部后续工作：APK 域名自定义、主站改造、
+> GitHub Releases 发布通道、正式签名。此前的章节只覆盖到 11:08。
+
+### C.1 APK 自定义域名（SettingsScreen 增强）
+
+**问题**：原代码把作者的隧道域名写死在 APK 里（`MainActivity.kt` 的
+`host.ifBlank { "xiaoxue1.cc.cd" }`），换部署环境必须改代码重编。
+
+**改造**（`SettingsScreen.kt`）：
+
+新增「信令服务器」板块，放在页面最顶部第一个 Section：
+
+```kotlin
+// 默认值从 BuildConfig 读，不写死
+val defaultHost = BuildConfig.DEFAULT_SIGNAL_HOST
+val defaultPort = BuildConfig.DEFAULT_SIGNAL_PORT
+val defaultTls  = BuildConfig.DEFAULT_SIGNAL_TLS
+
+// 草稿态：只有点「保存」才落盘
+var hostDraft by remember { mutableStateOf("") }
+var portDraft by remember { mutableStateOf("443") }
+var tlsDraft  by remember { mutableStateOf(true) }
+var hostDirty by remember { mutableStateOf(false) }
+
+LaunchedEffect(Unit) {
+    s = store.snapshot()
+    hostDraft = s.host.ifBlank { defaultHost }
+    portDraft = (if (s.host.isBlank()) defaultPort else s.port).toString()
+    tlsDraft  = if (s.host.isBlank()) defaultTls else s.tls
+    loaded = true
+}
+```
+
+输入框绑 `hostDraft` 草稿而非 `s.host`：
+**DataStore 每次写盘都有开销，逐字符落盘会卡输入**。
+
+三个按钮：`保存` / `恢复默认` / `查看服务器配置`。
+有未保存改动时显示橙色提示「有未保存的改动，点『保存』后下次连接生效」。
+
+**`SettingsStore` 新增方法**：
+
+```kotlin
+suspend fun setHost(host: String) = ctx.dataStore.edit { it[K.host] = host.trim() }
+suspend fun setPort(port: Int)    = ctx.dataStore.edit { it[K.port] = port }
+suspend fun setTls(on: Boolean)   = ctx.dataStore.edit { it[K.tls] = on }
+```
+
+不复用 `saveTarget`：那需要完整 `Target`（含 deviceId/pin），会覆盖当前登录态。
+空字符串语义 = 恢复默认（读取时回退到 BuildConfig）。
+
+### C.2 服务器配置弹窗（ServerConfigDialog）
+
+三段式展示：
+
+| 段 | 内容 | 来源 |
+|---|---|---|
+| 信令（高亮蓝框） | `wss://host:port/ws` | DataStore / BuildConfig 拼出 |
+| STUN | 两行公共 STUN | 写死，与被控端 `config.py` 的 `DEFAULTS` 一致 |
+| TURN | `（未配置）` | 提示在被控端 `config.json` 的 `turn` 字段填 |
+
+底部灰框说明：**实际生效的 ICE 服务器由被控端在握手时下发**，
+此页展示的是当前配置与默认值。
+
+> 为什么 STUN/TURN 不动态读：它们在**被控端** `config.json` 里配置，
+> APK 拿不到。`welcome` 帧会下发 `iceServers`，但设置页打开时
+> 可能还没连接。
+
+### C.3 主站 UI 改造（wed/index.html）
+
+**文件**：`D:\Desktop\sx\wed\index.html`（66 KB → 77 KB，1501 → 1787 行）
+
+**① stxdesk 下载卡片**（渐变高亮 + NEW 徽章）：
+
+```html
+<div class="card card-stxdesk" data-liquid onclick="openStxdesk()">
+    <div class="card-title">
+        远程控制 · stxdesk
+        <span class="card-badge-new">NEW</span>
+    </div>
+    <div class="card-desc">P2P 直连 · 零中转 · EXE + APK</div>
+</div>
+```
+
+弹窗三选项（复用影视解析的 `.mb-opt` UI 逻辑，新建 `.sx-opt` 更醒目版本）：
+
+| 选项 | 目标文件 | 尺寸 |
+|---|---|---|
+| Windows 被控端（推荐） | `stxdesk-Setup.exe` | 安装器 |
+| 绿色版（免安装） | `stxdesk-host-win64.zip` | ~166 MB |
+| Android 控制端 | `stxdesk.apk` | ~20 MB |
+
+底部有 `ghproxy.net` 镜像加速按钮 + GitHub Releases 链接。
+
+**② 工具箱合并**：原来两张独立 `<a>` 卡（`/nt.py`、`/nt.a.sh`）
+合并成一张 `onclick="openToolbox()"`，弹窗内二级选择：
+
+```js
+function dlToolbox(kind) {
+    const ts = Date.now();          // 防缓存
+    const a = document.createElement('a');
+    if (kind === 'py') {
+        a.href = '/nt.py?t=' + ts;      a.download = 'network-toolbox.py';
+    } else {
+        a.href = '/nt.a.sh?t=' + ts;    a.download = 'network-toolbox.sh';
+    }
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    closeToolbox();
+}
+```
+
+### C.4 下载加速：GitHub Releases
+
+**问题**：Cloudflare Tunnel 在国内拉 100MB+ 文件经常掉到几十 KB/s 甚至
+TCP 重置。不是带宽问题，是**路由问题**——免费版对未经缓存的大文件
+走回源直连 + 国内出口拥塞。
+
+**方案对比**：
+
+| 方案 | 结论 |
+|---|---|
+| Cloudflare 直链 | ❌ 国内几十 KB/s，大文件基本不可用 |
+| **GitHub Releases** | ✅ 有 Fastly CDN 加速，国内 2~10 MB/s，支持 Range 断点续传，免登录 |
+| 蓝奏云 | ❌ 需要特定 UA + 第三方解析接口，这类服务随时失效，反而制造新单点 |
+| 自建 CDN | ❌ 成本高，不值得 |
+
+**最终只用 GitHub Releases**，额外提供 `ghproxy.net` 镜像按钮作国内备用。
+
+**免登录直链格式**：
+
+```
+https://github.com/Mint-xx/stxdesk/releases/latest/download/stxdesk.apk
+https://github.com/Mint-xx/stxdesk/releases/latest/download/stxdesk-host-win64.zip
+https://github.com/Mint-xx/stxdesk/releases/latest/download/stxdesk-Setup.exe
+```
+
+`/releases/latest/download/` 永远指向最新 Release 的同名资产 →
+**发新版不用改任何 HTML**。
+
+**这要求资产文件名固定**（不能带版本号），所以 `release_github.py`
+里 zip 包名是 `stxdesk-host-win64.zip` 而不是 `stxdesk-host-win64-v0.1.0.zip`。
+
+### C.5 release_github.py 实现
+
+**位置**：`server-python/scripts/release_github.py`（约 540 行）
+
+**流程**：
+
+```
+扫描产物 → onedir 打 zip → 选 gh / REST 通道 → 建 Release → 逐项上传 → 打印直链
+```
+
+**产物扫描规则**：
+
+| 源 | Release 上的名字 |
+|---|---|
+| `dist/stxdesk-host/`（onedir 目录） | `stxdesk-host-win64.zip`（现场打包，3944 文件 430MB → 166MB） |
+| `dist/stxdesk-host/stxdesk-host.exe` | `stxdesk-host.exe`（单文件，增量更新用） |
+| `dist/stxdesk-Setup.exe` | `stxdesk-Setup.exe` |
+| `app/build/outputs/apk/release/app-release.apk` | `stxdesk.apk`（**优先**） |
+| `app/build/outputs/apk/debug/app-debug.apk` | `stxdesk.apk`（回退，仅当无 release） |
+| `dist-release/version.json` | `version.json`（自动更新清单） |
+| `site/download.html` | `download.html` |
+
+**双通道设计**：
+
+```python
+use_gh = have_gh() and gh_authed()
+token  = token_from_env()
+
+if use_gh:
+    gh_create_or_get(...)      # gh CLI（自动处理认证）
+    gh_upload(...)
+elif token:
+    api_publish(...)            # REST API 回退（需 GITHUB_TOKEN）
+else:
+    warn("请二选一：gh auth login / set GITHUB_TOKEN")
+```
+
+**三个设计取舍**：
+
+1. **不自动 `git push`**：发布资产和推代码是两件事，混在一起容易出错
+2. **不删旧 Release**：Release 是用户可见的历史，删了旧链接会 404
+3. **上传前删同名资产**：`gh release upload` 遇同名会 409
+
+**用法**：
+
+```powershell
+# dry-run 看计划（不上传）
+python scripts/release_github.py --dry-run
+
+# 正式发布
+python scripts/release_github.py --tag v0.1.0 --notes "改了什么"
+python scripts/release_github.py --tag v0.2.0 --notes-file CHANGELOG.md
+python scripts/release_github.py --prerelease       # 标记预发布
+```
+
+环境变量（可选，覆盖默认）：
+```powershell
+$env:STXDESK_GH_OWNER = 'Mint-xx'
+$env:STXDESK_GH_REPO  = 'stxdesk'
+$env:GITHUB_TOKEN     = 'ghp_xxx'      # 无 gh CLI 时用
+```
+
+### C.6 两个真实 bug（发布过程中踩到）
+
+#### Bug 17：`gh release upload` 不认目标文件名
+
+**症状**：上传后 Release 上的资产叫 `app-debug.apk`，而不是 `stxdesk.apk`。
+导致 `/releases/latest/download/stxdesk.apk` 会 404。
+
+而且 `--clobber` 让第二次上传（目标名 `stxdesk-debug.apk`）直接覆盖了第一次，
+最后只有一个名字错的资产。
+
+**根因**：`gh release upload` **默认用本地文件名**，无法直接指定远端名字。
+`--clobber` 只解决同名覆盖，不解决改名。
+
+**修复**（`release_github.py:gh_upload`）：
+
+```python
+src = path
+if path.name != name:
+    tmpdir = Path(tempfile.gettempdir()) / "stxdesk-release" / "renamed"
+    tmpdir.mkdir(parents=True, exist_ok=True)
+    tmp_copy = tmpdir / name
+    if not (tmp_copy.exists() and tmp_copy.stat().st_size == path.stat().st_size):
+        shutil.copy2(path, tmp_copy)
+    src = tmp_copy
+    log("  改名上传：%s -> %s" % (path.name, name))
+```
+
+已删掉错误的 `app-debug.apk` 并重新上传，两个 APK 名字都对了。
+
+#### Bug 18：`subprocess(text=True)` 在 Windows 用 GBK 解码管道
+
+**报错**：
+
+```
+Exception in thread Thread-3 (_readerthread):
+  File "subprocess.py", line 1515, in _readerthread
+    buffer.append(fh.read())
+UnicodeDecodeError: 'gbk' codec can't decode byte 0x93 in position 15: illegal multibyte sequence
+```
+
+**根因**：`text=True` 让 subprocess 用系统默认编码（GBK）解码管道。
+gh 输出里有 UTF-8 的 emoji / 中文就崩。
+
+更麻烦的是这个异常发生在 **reader thread 里**，主流程完全看不到，
+只留一堆红色噪音，很容易误判为"上传失败"。
+
+**修复**：
+
+```python
+def run(cmd, cwd=None, timeout=1800, check=False):
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=timeout,
+                       shell=isinstance(cmd, str))     # ★ 不用 text=True
+    out = _decode(p.stdout) + _decode(p.stderr)
+    ...
+
+def _decode(raw: bytes | None) -> str:
+    """按 utf-8 → gbk → latin-1 依次尝试。"""
+    if not raw:
+        return ""
+    for enc in ("utf-8", "gbk", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except Exception:
+            continue
+    return raw.decode("utf-8", "replace")
+```
+
+> 同样的坑在 `wol.py:get_mac()` 里也遇到过（ipconfig 中文输出），
+> 用的是同样的三级解码。
+
+### C.7 正式签名
+
+**生成密钥库**：
+
+```powershell
+$env:JAVA_HOME='C:\Users\11157\AppData\Local\Programs\Eclipse Adoptium\jdk-17.0.20.101-hotspot'
+$kt = "$env:JAVA_HOME\bin\keytool.exe"
+
+& $kt -genkeypair -v `
+  -keystore app\stxdesk-release.jks `
+  -alias stxdesk `
+  -keyalg RSA -keysize 2048 -validity 10950 `
+  -storepass 'StxDesk@2026#Rel' -keypass 'StxDesk@2026#Rel' `
+  -dname "CN=stxdesk, OU=Remote, O=Mint-xx, L=Beijing, ST=Beijing, C=CN"
+```
+
+**密钥信息**：
+
+| 项 | 值 |
+|---|---|
+| 算法 | RSA 2048 + SHA256withRSA |
+| 有效期 | 10,950 天（30 年，到 2056 年） |
+| 证书 DN | `CN=stxdesk, OU=Remote, O=Mint-xx, L=Beijing, ST=Beijing, C=CN` |
+| SHA-256 指纹 | `BB:B7:54:CB:DD:E6:7A:F4:62:52:F4:91:DC:B4:B8:ED:64:F2:23:EE:52:2F:19:CC:97:B7:E3:1B:BC:04:05:D3` |
+| SHA-1 指纹 | `CA:39:A2:38:AA:79:10:EF:A0:E5:D9:A4:36:1A:49:DB:09:17:21:85` |
+| 文件 | `client-android/app/stxdesk-release.jks`（2.7 KB） |
+| 密码 | `StxDesk@2026#Rel`（存于 `client-android/keystore.properties`） |
+
+**签名验证结果**：
+
+```
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): true
+Signer #1 certificate DN: CN=stxdesk, OU=Remote, O=Mint-xx, ...
+Signer #1 key algorithm: RSA
+Signer #1 key size (bits): 2048
+```
+
+v1 为 false 不影响：本项目 `minSdk=24`（Android 7.0），v2 已足够。
+
+### C.8 ⚠️ 密钥保管（最高优先级）
+
+**这是整个项目最不能丢的东西。**
+
+- **丢失** → 用户已安装的版本永远无法升级（签名不一致，Android 拒绝覆盖安装），
+  只能让所有用户卸载重装
+- **泄露** → 别人可以冒充你发布"官方更新"，接管所有用户
+
+**必须做**：
+1. 把 `stxdesk-release.jks` + 密码复制到**密码管理器**（Bitwarden / 1Password）
+   或离线 U 盘 / 打印纸质存档
+2. 确认**没有**推到 GitHub（已验证 `.gitignore` 排除）：
+   ```
+   .gitignore:30:*.jks
+   .gitignore:32:keystore.properties
+   ```
+
+### C.9 Bug 19：storeFile 路径基准错误
+
+**报错**：
+
+```
+Execution failed for task ':app:validateSigningRelease'.
+> Keystore file 'D:\...\client-android\app\app\stxdesk-release.jks' not found
+```
+
+**根因**：路径里出现了重复的 `app\app\`。
+
+`keystore.properties` 写的是 `storeFile=app/stxdesk-release.jks`，
+但 Gradle 在 **app 模块目录**（`client-android/app/`）里调 `file()` 解析，
+两者叠加就成了 `app/app/...`。
+
+**修复**：
+
+```properties
+# storeFile 是相对于 **app 模块目录**（client-android/app/）的路径
+storeFile=stxdesk-release.jks
+```
+
+同时 `build.gradle.kts` 里加了存在性预检 + 启动打印：
+
+```kotlin
+val hasKeystore = keystoreProps.exists() && runCatching {
+    val p = Properties()
+    keystoreProps.inputStream().use { p.load(it) }
+    file(p.getProperty("storeFile", "stxdesk-release.jks")).exists()
+}.getOrDefault(false)
+...
+println("[stxdesk] release signing: ${ksFile.path} (exists=${ksFile.exists()})")
+```
+
+### C.10 Bug 20：`signingConfigs` 块外不能访问 `storeFile`
+
+**报错**：
+
+```
+Line 64: println("[stxdesk] release 签名已配置：${storeFile?.path} ...")
+                                              ^ Unresolved reference: storeFile
+```
+
+**根因**：`storeFile` 是 `ApkSigningConfig` 的属性，在 `signingConfigs { }`
+块外面访问不到。
+
+**修复**：先算好局部变量再进块：
+
+```kotlin
+val ksFile = file(props.getProperty("storeFile", "stxdesk-release.jks"))
+signingConfigs {
+    create("release") {
+        storeFile = ksFile
+        ...
+    }
+}
+println("[stxdesk] release signing: ${ksFile.path} (exists=${ksFile.exists()})")
+```
+
+### C.11 APK 体积优化成果
+
+| 版本 | 大小 | 说明 |
+|---|---|---|
+| debug | 43.43 MB | 无压缩、双 ABI、带调试符号 |
+| **release** | **20.2 MB** | **-53%** |
+
+release 构建启用：
+- `isMinifyEnabled = true`（R8 代码压缩 + 混淆，裁掉未使用代码）
+- `isShrinkResources = true`（移除未引用资源）
+- 单一 ABI（arm64-v8a + armeabi-v7a 但 R8 合并不必要的）
+
+### C.12 Git 仓库与推送
+
+**仓库**：https://github.com/Mint-xx/stxdesk（public）
+
+> 必须 public：Release 直链要免登录访问，私有仓库的资产链接需要 token。
+
+**提交历史**（截至 2026-12-05 14:00）：
+
+```
+b2a69eb feat(android): 启用 release 签名，APK 从 43MB 降到 20MB
+c1ef9ca fix(release): gh upload 改名逻辑 + subprocess GBK 解码修复
+8734faf stxdesk v0.1.0: P2P 远程控制（EXE + APK 全功能）
+```
+
+**`.gitignore` 关键条目**（防泄露）：
+
+```
+config.json              # 含设备号 / PIN
+*.jks                    # 签名密钥库
+*.keystore
+keystore.properties      # 签名密码明文
+*.apk                    # 产物，走 Release 分发
+dist/  build/            # 构建产物
+dist-release/
+data/  rt/               # 运行时数据
+```
+
+### C.13 Release v0.1.0 最终状态
+
+**地址**：https://github.com/Mint-xx/stxdesk/releases/tag/v0.1.0
+
+| 资产 | 大小 | 状态 |
+|---|---|---|
+| `stxdesk.apk` | 20.2 MB | ✅ 已签名 v2+v3 |
+| `stxdesk-host-win64.zip` | 166.4 MB | ✅ onedir 打包 |
+| `stxdesk-host.exe` | 11.9 MB | ✅ 单文件 |
+| `version.json` | 190 B | ✅ 自动更新清单 |
+| `download.html` | 12 KB | ✅ 下载页 |
+
+**下载直链验证**（curl 实测）：
+
+```
+stxdesk.apk          → HTTP 200 → release-assets.githubusercontent.com/...
+stxdesk-host-win64.zip → HTTP 200 → release-assets.githubusercontent.com/...
+stxdesk-host.exe     → HTTP 200 → release-assets.githubusercontent.com/...
+```
+
+三条全部 302 到 Fastly CDN 节点，文件名正确。
+
+### C.14 遗留问题
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| `stxdesk-Setup.exe` | ❌ 未生成 | 需装 Inno Setup 6（`winget install JRSoftware.InnoSetup`），当前只提供 ZIP 绿色版 |
+| `gh` CLI PATH | ⚠️ 当前会话需手动刷 | 新终端已生效：`$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')` |
+| 主站 `download.html` | ⚠️ 本地已改，未部署 | 需上传到 Cloudflare Pages 或重启 3000 端口服务 |
+| GitHub token | ⚠️ 需更换 | 之前的 `ghp_jIAA...` 已暴露在对话中且权限过大（含 `admin:enterprise`、`delete_repo`） |
+
+---
+
+## 附录 D：常用命令速查（2026-12-05 更新）
+
+### 环境准备（每个新终端）
+
+```powershell
+# gh CLI（安装后 PATH 未刷新时）
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+
+# Android 构建
+$env:ANDROID_HOME='D:\Projram\SDK'
+$env:JAVA_HOME='C:\Users\11157\AppData\Local\Programs\Eclipse Adoptium\jdk-17.0.20.101-hotspot'
+$gradle='C:\Users\11157\.gradle\wrapper\dists\gradle-8.10.2-bin\2v2hsuvdk74ixzimtqjw1t6ap\gradle-8.10.2\bin\gradle.bat'
+```
+
+### 完整发版流程
+
+```powershell
+# 1) 图标（改了设计才需要）
+cd D:\Desktop\sx\stxdesk\server-python
+python scripts\make_icons.py
+
+# 2) EXE
+python -m PyInstaller build.spec --noconfirm --clean
+
+# 3) APK（release，已签名）
+cd ..\client-android
+& $gradle :app:assembleRelease --console=plain --offline
+
+# 4) 安装器（需 Inno Setup）
+cd ..\server-python
+iscc setup.iss
+
+# 5) 发布到 GitHub
+python scripts\release_github.py --dry-run                    # 先看计划
+python scripts\release_github.py --tag v0.2.0 --notes "改动"
+
+# 6) 提交代码（发布资产不自动 push）
+cd ..
+git add -A
+git -c core.quotepath=false commit -m "..."
+git push
+```
+
+### 验证与排障
+
+```powershell
+# 签名验证
+& "$env:ANDROID_HOME\build-tools\34.0.0\apksigner.bat" verify --verbose --print-certs `
+  app\build\outputs\apk\release\app-release.apk
+
+# 密钥库内容
+& "$env:JAVA_HOME\bin\keytool.exe" -list -v `
+  -keystore app\stxdesk-release.jks -storepass 'StxDesk@2026#Rel'
+
+# Release 资产清单
+gh release view v0.1.0 --repo Mint-xx/stxdesk
+
+# 直链测试（-IL 跟 HEAD 重定向）
+curl.exe -sIL -o NUL -w "%{http_code}`n" `
+  https://github.com/Mint-xx/stxdesk/releases/latest/download/stxdesk.apk
+
+# exe 启动验证
+.\dist\stxdesk-host\stxdesk-host.exe --headless --seconds 12 --port 18680
+Invoke-WebRequest http://127.0.0.1:18680/health
+```
+
+### 自检
+
+```powershell
+cd D:\Desktop\sx\stxdesk\server-python
+python scripts\selftest_optimizations.py   # 92 项
+python scripts\selftest_h264.py            # 17 项
+python scripts\selftest_terminal.py        # 25 项
+python scripts\selftest_e2e.py             # 25 项（真对端）
+python scripts\selftest_signaling.py       # 13 项（需先起服务）
+```
+
+---
+
+**文档结束（2026-12-05 14:00 更新）。**
+
+> 本次更新补充了附录 C（发布链路与签名）与附录 D（命令速查），
+> 涵盖 11:08 之后的所有工作：APK 域名自定义、主站 UI 改造、
+> GitHub Releases 发布通道、正式签名、以及 4 个新踩的 bug。
