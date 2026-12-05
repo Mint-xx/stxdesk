@@ -661,12 +661,13 @@ class WebRtcManager(
     private fun handleFileJson(obj: JsonObject) {
         when (obj.str("op")) {
             "list_result" -> emit(parseFileList(obj))
-            "get_begin" -> emit(
-                DcEvent.FileBegin(
-                    handle = obj.str("handle")?.toIntOrNull() ?: 0,
-                    name = obj.str("name") ?: "",
-                    size = obj.str("size")?.toLongOrNull() ?: 0L,
-                ))
+            "get_begin" -> {
+                val h = obj.str("handle")?.toIntOrNull() ?: 0
+                val nm = obj.str("name") ?: ""
+                beginDownload(h, nm)
+                emit(DcEvent.FileBegin(handle = h, name = nm,
+                    size = obj.str("size")?.toLongOrNull() ?: 0L))
+            }
             "put_ready" -> {
                 // ★ 上传流程要拿到后端分配的 handle 才能发分片。
                 //   先交给等待中的上传线程，再照常发事件（UI 可显示"开始"）。
@@ -674,7 +675,11 @@ class WebRtcManager(
                 onUploadReady(h)
                 emit(DcEvent.FileEnd(h, true, "ready"))
             }
-            "get_end", "put_done" -> emit(
+            "get_end" -> {
+                val h = obj.str("handle")?.toIntOrNull() ?: 0
+                endDownload(h, true)
+            }
+            "put_done" -> emit(
                 DcEvent.FileEnd(
                     obj.str("handle")?.toIntOrNull() ?: 0, true,
                     obj.str("path") ?: "done"))
@@ -1002,6 +1007,84 @@ class WebRtcManager(
         }
     }
 
+
+
+    // ---------------------------------------------------------- 文件下载
+    /** 当前进行中的下载。 */
+    private var downloadTarget: FileDownloadTarget? = null
+    private var downloadSink: java.io.OutputStream? = null
+    private var downloadHandle: Int = -1
+    private var downloadName: String = ""
+
+    /**
+     * 请求下载远端文件。
+     *
+     * 协议（对齐 server-python/filetransfer.py）
+     * ========================================
+     *   {"type":"file","op":"get","path":"C:\\full\\path"}
+     *     → {"op":"get_begin","handle":H,"name":..,"size":..}
+     *     → 二进制分片（[magic 0x01][handle uint16][data]）走 bulk
+     *     → {"op":"get_end","handle":H,...}
+     */
+    fun requestDownload(remotePath: String, target: FileDownloadTarget) {
+        val ctrl = channels[DC_INPUT]
+        if (ctrl == null) {
+            log("download: input channel not ready")
+            return
+        }
+        downloadTarget = target
+        downloadName = target.name()
+        sendJson(DC_INPUT, org.json.JSONObject().apply {
+            put("type", "file")
+            put("op", "get")
+            put("path", remotePath)
+        }.toString())
+        log("download request: $remotePath")
+    }
+
+    /** get_begin 时由 handleFileJson 调用。 */
+    private fun beginDownload(handle: Int, name: String) {
+        downloadHandle = handle
+        if (name.isNotBlank()) downloadName = name
+        val out = downloadTarget?.open(downloadName)
+        if (out == null) {
+            log("download: cannot open output for $downloadName")
+            sendJson(DC_INPUT,
+                """{"type":"file","op":"cancel","handle":$handle}""")
+            downloadTarget = null
+            return
+        }
+        downloadSink = out
+        log("download begin: $downloadName handle=$handle")
+    }
+
+    /** 分片写入（从 handleFileBinary 调用）。 */
+    private fun writeDownloadChunk(handle: Int, data: ByteArray) {
+        if (handle != downloadHandle) return
+        try {
+            downloadSink?.write(data)
+            downloadSink?.flush()
+        } catch (e: Exception) {
+            log("download write failed: ${e.message}")
+        }
+    }
+
+    /** get_end 时收尾。 */
+    private fun endDownload(handle: Int, ok: Boolean) {
+        if (handle != downloadHandle) return
+        try {
+            downloadSink?.close()
+        } catch (_: Exception) {
+        }
+        downloadSink = null
+        downloadHandle = -1
+        downloadTarget = null
+        if (ok) log("download done: $downloadName")
+        else log("download aborted: $downloadName")
+        emit(DcEvent.FileEnd(handle, ok,
+            if (ok) downloadName else "download failed"))
+    }
+
     val inputReady: Boolean
         get() = channels[DC_INPUT]?.state() == DataChannel.State.OPEN
 
@@ -1205,3 +1288,22 @@ private fun JsonObject.str(key: String): String? =
 
 private fun JsonObject.bool(key: String): Boolean? =
     str(key)?.let { it == "true" || it == "1" }
+
+/**
+ * 下载目标抽象。
+ *
+ * 为什么用接口而不是直接传 File
+ * ============================
+ * Android 10+ 推荐写 MediaStore（用户能在下载目录看到，
+ * 且不需要存储权限）；Android 9 及以下只能写文件系统。
+ * 两者的句柄类型完全不同（Uri vs File）。
+ * 用接口把"打开可写流"这件事交给 UI 层决定，WebRtcManager
+ * 只管把分片写进去。
+ */
+interface FileDownloadTarget {
+    /** 文件名（被控端给的名字）。 */
+    fun name(): String
+
+    /** 打开可写流。返回 null 表示无法创建（权限/空间问题）。 */
+    fun open(name: String): java.io.OutputStream?
+}

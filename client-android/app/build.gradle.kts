@@ -20,8 +20,8 @@ android {
         applicationId = "com.stxdesk.remote"
         minSdk = 24                 // WebRTC + Compose 的下限，覆盖到 Android 7
         targetSdk = 34
-        versionCode = 101
-        versionName = "0.1.1"
+        versionCode = 102
+        versionName = "0.1.2"
 
         // 默认信令地址，可在首页"高级设置"里覆盖（存 DataStore）
         buildConfigField("String", "DEFAULT_SIGNAL_HOST", "\"\"")  // 空：必须由用户在设置页填写

@@ -109,6 +109,7 @@ import androidx.compose.material.icons.filled.PictureInPictureAlt
 import android.net.Uri
 import kotlinx.coroutines.withContext
 import com.stxdesk.remote.ui.panel.humanSize
+import com.stxdesk.remote.webrtc.FileDownloadTarget
 
 private const val TAG = "RemoteVideo"
 
@@ -206,6 +207,10 @@ class RemoteVideoActivity : ComponentActivity() {
     private var mouseSensitivity by mutableStateOf(1.0f)
 
     private var screenshot: ScreenCapture? = null
+
+    // ---- 下载目标（等待 FileEnd 时用来收尾）
+    private var lastDownloadUri: android.net.Uri? = null
+    private var lastDownloadFile: java.io.File? = null
     private var recorder: ScreenCapture.Recorder? = null
     private var voiceMeter: VoiceLevelMeter? = null
     private var recTicker: Job? = null
@@ -430,6 +435,15 @@ class RemoteVideoActivity : ComponentActivity() {
     private fun handleSignal(ev: SignalEvent) {
         when (ev) {
             is SignalEvent.WelcomeEvent -> {
+                // ★ 整个分支包 try/catch
+                //
+                // 用户反馈"点连接后在连接中动画处闪退"。
+                // 真因是 Manifest 缺 RECORD_AUDIO，Talkback 创建音频轨
+                // 抛 SecurityException，而这里没有兜底 → 直接崩。
+                //
+                // 权限已补（见 AndroidManifest），但任何一步失败都不该
+                // 让整个应用挂掉：音频挂了也要能看画面。
+                try {
                 val w = ev.welcome.screen
                 if (w.w > 0 && w.h > 0) {
                     remoteSize = w.w to w.h
@@ -454,7 +468,20 @@ class RemoteVideoActivity : ComponentActivity() {
                     wantAudio = true,
                 )
                 val who = ev.welcome.deviceName.ifBlank { ev.welcome.deviceId }
-                ScreenKeepAliveService.start(this, "正在连接 $who")
+                // 通知权限未授予时 startForegroundService 会抛
+                // ForegroundServiceStartNotAllowedException / SecurityException，
+                // 单个 try 包住，失败只是没有通知栏，不该崩
+                try {
+                    ScreenKeepAliveService.start(this, "正在连接 $who")
+                } catch (e: Exception) {
+                    Log.w(TAG, "keepalive start failed: ${e.message}")
+                }
+                } catch (e: Exception) {
+                    // 整个 welcome 处理失败 → 回到失败态，给用户可读提示
+                    Log.e(TAG, "welcome handling failed", e)
+                    errorText = "连接初始化失败：${e.message ?: e.javaClass.simpleName}"
+                    linkState = LinkState.FAILED
+                }
             }
 
             is SignalEvent.RemoteSdp -> rtc?.onRemoteSdp(ev.sdpType, ev.sdp)
@@ -585,10 +612,18 @@ class RemoteVideoActivity : ComponentActivity() {
             }
 
             is DcEvent.SettingAck,
-            is DcEvent.FileBegin,
             is DcEvent.FileChunk,
-            is DcEvent.FileEnd,
             -> Unit
+
+            // 下载收尾：get_end 时把 MediaStore 的 IS_PENDING 归零，
+            // 让文件管理器能看到
+            is DcEvent.FileEnd -> {
+                finishDownload(ev.ok, ev.message)
+            }
+
+            is DcEvent.FileBegin -> {
+                lastLog = "开始接收 ${ev.name}"
+            }
 
             is DcEvent.Unknown -> Log.d(TAG, "dc unknown: ${ev.raw.take(80)}")
         }
@@ -1118,8 +1153,8 @@ class RemoteVideoActivity : ComponentActivity() {
                             if (idx > 2) filePath.substring(0, idx) else ""
                         requestFileList(parent)
                     },
-                    onDownload = { e -> lastLog = "下载 ${e.name}" },
-                    onUpload = { lastLog = "上传需在系统文件选择器里挑选" },
+                    onDownload = { e -> downloadFile(e) },
+                    onUpload = { pickFileToUpload() },
                     onClose = { showFilePanel = false },
                 )
             }
@@ -1197,6 +1232,90 @@ class RemoteVideoActivity : ComponentActivity() {
         } catch (e: Exception) {
             flash("无法打开文件选择器：${e.message}")
         }
+    }
+
+    /**
+     * 下载远端文件到本机。
+     *
+     * 流程
+     * ====
+     *   1. 问被控端要文件（file op=get）
+     *   2. 被控端回 get_begin{handle, name, size}
+     *   3. 我们用 MediaStore 建一个目标 URI，交给 WebRtcManager 写
+     *   4. 分片从 bulk 通道来，WebRtcManager 写进 FileSink
+     *   5. get_end 时关闭并通知相册
+     *
+     * 为什么落 MediaStore 而不是私有目录
+     * ==================================
+     * 私有目录（getExternalFilesDir）用户没法直接在文件管理器里看到，
+     * 还得再"导出"一次。直接写 Downloads 用户下载完就能找到。
+     * Android 10+ 写 MediaStore 不需要任何权限。
+     */
+    private fun downloadFile(e: FileEntry) {
+        val full = joinRemotePath(filePath, e.name)
+        flash("正在请求 ${e.name}…")
+
+        val pending = object : FileDownloadTarget {
+            override fun name(): String = e.name
+            override fun open(name: String): java.io.OutputStream? =
+                openDownloadStream(name)
+        }
+        rtc?.requestDownload(full, pending)
+    }
+
+    /** 在 Downloads 里建一个文件，返回可写流。 */
+    private fun openDownloadStream(name: String): java.io.OutputStream? {
+        return try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
+                        name)
+                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE,
+                        "application/octet-stream")
+                    put(android.provider.MediaStore.MediaColumns
+                        .RELATIVE_PATH,
+                        android.os.Environment.DIRECTORY_DOWNLOADS)
+                    put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(
+                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    values) ?: return null
+                lastDownloadUri = uri
+                contentResolver.openOutputStream(uri)
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = android.os.Environment
+                    .getExternalStoragePublicDirectory(
+                        android.os.Environment.DIRECTORY_DOWNLOADS)
+                dir.mkdirs()
+                val f = java.io.File(dir, name)
+                lastDownloadFile = f
+                java.io.FileOutputStream(f)
+            }
+        } catch (ex: Exception) {
+            flash("无法创建下载文件：${ex.message}")
+            null
+        }
+    }
+
+    /** 下载完成时调用（由 FileEnd 事件触发）。 */
+    private fun finishDownload(ok: Boolean, msg: String) {
+        val uri = lastDownloadUri
+        if (ok && uri != null && Build.VERSION.SDK_INT >= 29) {
+            // IS_PENDING 置 0，通知相册/文件管理器
+            try {
+                val v = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                contentResolver.update(uri, v, null, null)
+            } catch (_: Exception) {
+            }
+        }
+        val path = uri?.toString() ?: lastDownloadFile?.absolutePath ?: ""
+        flash(if (ok) "已保存到下载目录：${path.takeLast(48)}"
+        else "下载失败：$msg")
+        lastDownloadUri = null
+        lastDownloadFile = null
     }
 
     private fun startUpload(uri: android.net.Uri) {
@@ -1695,4 +1814,11 @@ private fun stateLabel(s: LinkState) = when (s) {
     LinkState.RECONNECTING -> "重连中…"
     LinkState.FAILED -> "连接失败"
     LinkState.CLOSED -> "已断开"
+}
+
+/** 拼远端路径（Windows 分隔符）。 */
+fun joinRemotePath(dir: String, name: String): String {
+    if (dir.isBlank()) return name
+    val sep = if (dir.endsWith("\\") || dir.endsWith("/")) "" else "\\"
+    return dir + sep + name
 }

@@ -93,6 +93,8 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
     // 权限请求：只用于「系统权限」区块。授权后通过 permTick 触发重组，
     // 让「已授权 / 未授权」的状态立刻更新（否则要退出重进才变）。
     var permTick by remember { mutableStateOf(0) }
+    var checking by remember { mutableStateOf(false) }
+    var updateMsg by remember { mutableStateOf("") }
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ ->
@@ -580,10 +582,17 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
                 ok = notifyOk,
                 why = "前台服务通知被丢弃会导致切后台 30 秒必断",
                 onFix = {
-                    if (Build.VERSION.SDK_INT >= 33) {
-                        permLauncher.launch(
-                            Manifest.permission.POST_NOTIFICATIONS)
-                    }
+                    // ★ 不依赖 rememberLauncherForActivityResult
+                    //
+                    // 早期用 permLauncher.launch()，在 SettingsActivity
+                    // 里点了没反应 —— launcher 需要宿主 Activity 实现
+                    // ActivityResultRegistrar 并保证在 onCreate 之前
+                    // 注册，Compose 里的 remember 在 Activity 重建后
+                    // 可能拿到失效的注册句柄。
+                    //
+                    // 改成直接跳系统设置页：100% 有反应，用户手动开完
+                    // 返回时 onResume 会重读状态。
+                    openAppSettings(ctx)
                 },
             )
 
@@ -596,7 +605,7 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
                 ok = micOk,
                 why = "按住说话（对讲）需要；不给不影响看画面",
                 soft = true,
-                onFix = { permLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                onFix = { openAppSettings(ctx) },
             )
 
             // ---- 电池优化豁免（Doze 会冻结后台）
@@ -633,7 +642,31 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
 
         // ============ 关于
         Section("关于") {
-            KeyValue("版本", "0.1.0")
+            KeyValue("版本", BuildConfig.VERSION_NAME)
+
+            Spacer(Modifier.height(8.dp))
+            ActionChip(
+                if (checking) "检查中…" else "检查更新",
+                primary = true,
+                enabled = !checking,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                scope.launch {
+                    checking = true
+                    updateMsg = ""
+                    updateMsg = checkForUpdate(ctx)
+                    checking = false
+                }
+            }
+            if (updateMsg.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    updateMsg,
+                    color = if (updateMsg.startsWith("发现")) Pal.Ok
+                    else Pal.TextSecondary,
+                    fontSize = 11.sp, lineHeight = 15.sp,
+                )
+            }
             KeyValue("传输", "WebRTC P2P（画面不经服务器）")
             KeyValue("视频编码", "H.264（Android 硬解）")
             KeyValue("信令", "WSS over Cloudflare Tunnel")
@@ -991,6 +1024,106 @@ private fun PermissionRow(
             ) {
                 Text("去授权", color = Color.White, fontSize = 11.sp)
             }
+        }
+    }
+}
+
+
+/**
+ * 检查更新。
+ *
+ * 为什么用 suspend + Dispatchers.IO
+ * ================================
+ * 网络请求必须离开主线程，否则界面卡住（用户会以为按钮没反应）。
+ *
+ * 更新源固定指向 GitHub Releases 的 version.json —— 与 EXE 端
+ * updater.DEFAULT_MANIFEST 同一个地址，保证两端看到同一个版本。
+ */
+suspend fun checkForUpdate(ctx: android.content.Context): String =
+    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val url = "https://github.com/Mint-xx/stxdesk/releases/latest/" +
+            "download/version.json"
+        try {
+            val conn = java.net.URL(url).openConnection()
+                as java.net.HttpURLConnection
+            conn.connectTimeout = 8000
+            conn.readTimeout = 8000
+            conn.setRequestProperty("User-Agent", "stxdesk-android")
+            conn.instanceFollowRedirects = true
+            if (conn.responseCode !in 200..299) {
+                return@withContext "检查失败：HTTP ${conn.responseCode}"
+            }
+            val text = conn.inputStream.bufferedReader()
+                .use { it.readText() }
+            val json = org.json.JSONObject(text)
+            val latest = json.optString("version", "")
+            val cur = com.stxdesk.remote.BuildConfig.VERSION_NAME
+            if (latest.isBlank()) {
+                return@withContext "检查失败：清单格式异常"
+            }
+            if (cmpVer(latest, cur) > 0) {
+                "发现新版本 $latest（当前 $cur）\n" +
+                    "请到 GitHub Releases 下载，或点下方链接"
+            } else {
+                "已是最新版本（$cur）"
+            }
+        } catch (e: Exception) {
+            val msg = e.message ?: e.javaClass.simpleName
+            "检查失败：${
+                if (msg.contains("timeout", true)) "连接超时（网络可能被拦截）"
+                else msg.take(60)
+            }"
+        }
+    }
+
+
+/** 比较版本号：返回 1 / 0 / -1。 */
+fun cmpVer(a: String, b: String): Int {
+    fun parse(v: String): List<Int> =
+        v.split(".").map { s ->
+            s.takeWhile { it.isDigit() }.toIntOrNull() ?: 0
+        }
+    val x = parse(a)
+    val y = parse(b)
+    for (i in 0 until maxOf(x.size, y.size)) {
+        val p = x.getOrElse(i) { 0 }
+        val q = y.getOrElse(i) { 0 }
+        if (p != q) return if (p > q) 1 else -1
+    }
+    return 0
+}
+
+
+/**
+ * 跳到本应用的系统设置页。
+ *
+ * 为什么不用运行时权限弹窗
+ * ========================
+ * `requestPermissions()` 只有在用户**没永久拒绝**过时才弹窗。
+ * 一旦用户选过「不再询问」，再调就什么都不发生（返回立即 DENIED），
+ * 用户会以为按钮坏了。
+ *
+ * 跳设置页是唯一 100% 有反应的做法。用户开完返回时
+ * Activity 的 onResume 会重新读权限状态，UI 自动更新。
+ */
+fun openAppSettings(ctx: android.content.Context) {
+    try {
+        val i = android.content.Intent(
+            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS
+        ).apply {
+            data = android.net.Uri.parse("package:${ctx.packageName}")
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        ctx.startActivity(i)
+    } catch (e: Exception) {
+        // 极少数 ROM 没有这个页面，退到应用列表
+        try {
+            ctx.startActivity(
+                android.content.Intent(
+                    android.provider.Settings.ACTION_SETTINGS
+                ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (_: Exception) {
         }
     }
 }
