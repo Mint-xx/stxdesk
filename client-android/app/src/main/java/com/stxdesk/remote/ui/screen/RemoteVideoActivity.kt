@@ -110,6 +110,7 @@ import android.net.Uri
 import kotlinx.coroutines.withContext
 import com.stxdesk.remote.ui.panel.humanSize
 import com.stxdesk.remote.webrtc.FileDownloadTarget
+import com.stxdesk.remote.util.AppLog
 
 private const val TAG = "RemoteVideo"
 
@@ -271,6 +272,15 @@ class RemoteVideoActivity : ComponentActivity() {
     // ------------------------------------------------------------ 生命周期
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 全局崩溃兜底：任何初始化异常都记日志 + 友好提示，
+        // 不要直接闪退（用户看不到任何信息，无法反馈）
+        Thread.setDefaultUncaughtExceptionHandler { _, e ->
+            try {
+                AppLog.e("CRASH", "uncaught: ${e.javaClass.simpleName}: " +
+                    "${e.message}\n${e.stackTraceToString().take(2000)}")
+            } catch (_: Throwable) {
+            }
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= 28) {
             window.attributes.layoutInDisplayCutoutMode =
@@ -425,10 +435,18 @@ class RemoteVideoActivity : ComponentActivity() {
 
     private fun connect() {
         val t = target ?: return
-        signaling?.connect(
-            t,
-            clientName = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
-        )
+        try {
+            signaling?.connect(
+                t,
+                clientName = "${Build.MANUFACTURER} ${Build.MODEL}"
+                    .trim(),
+            )
+        } catch (e: Exception) {
+            // WiFi 未开、URI 非法、OkHttp 初始化失败等
+            AppLog.e("CONNECT", "connect failed: ${e.message}")
+            errorText = "无法连接：${e.message ?: e.javaClass.simpleName}"
+            linkState = LinkState.FAILED
+        }
     }
 
     // ------------------------------------------------------------ 信令

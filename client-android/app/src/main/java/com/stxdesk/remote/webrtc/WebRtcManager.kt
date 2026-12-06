@@ -1270,6 +1270,9 @@ class WebRtcManager(
 
     private fun log(msg: String) {
         Log.i(TAG, msg)
+        // 同时写进应用内日志 —— 用户反馈"点连接闪退"时，
+        // 这段是唯一能还原现场的东西（没有 adb 也能截图发过来）
+        com.stxdesk.remote.util.AppLog.i("RTC", msg)
         onLog(msg)
     }
 

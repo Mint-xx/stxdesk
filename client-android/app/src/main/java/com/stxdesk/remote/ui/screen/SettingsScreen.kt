@@ -617,20 +617,7 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
                 ok = battOk,
                 why = "未豁免时 Doze 会冻结后台，几分钟后可能断连",
                 soft = true,
-                onFix = {
-                    runCatching {
-                        ctx.startActivity(
-                            android.content.Intent(
-                                android.provider.Settings
-                                    .ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
-                            ).apply {
-                                data = android.net.Uri.parse(
-                                    "package:${ctx.packageName}")
-                                addFlags(
-                                    android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                            })
-                    }
-                },
+                onFix = { openBatterySettings(ctx) },
             )
 
             Spacer(Modifier.height(10.dp))
@@ -671,6 +658,11 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
             KeyValue("视频编码", "H.264（Android 硬解）")
             KeyValue("信令", "WSS over Cloudflare Tunnel")
             Spacer(Modifier.height(8.dp))
+            BtnRow("查看运行日志") {
+                ctx.startActivity(
+                    android.content.Intent(ctx, LogActivity::class.java))
+            }
+            Spacer(Modifier.height(6.dp))
             BtnRow("清除访问码") {
                 scope.launch { store.clearPin() }
                 s = s.copy(pin = "")
@@ -1126,4 +1118,51 @@ fun openAppSettings(ctx: android.content.Context) {
         } catch (_: Exception) {
         }
     }
+}
+
+
+/**
+ * 打开电池优化设置。
+ *
+ * 为什么需要降级链
+ * ================
+ * `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 虽然能弹一个
+ * "是否允许后台运行"的对话框，但它有严格限制：
+ *   · 部分 ROM（MIUI / EMUI / ColorOS）直接 SecurityException
+ *   · Google Play 上架政策不允许滥用这个 intent
+ *   · 部分机型需要 MANAGE_EXTERNAL_STORAGE 同级权限才响应
+ *
+ * 所以三级降级：
+ *   ① 直接请求豁免（体验最好，一次弹窗）
+ *   ② 跳到"电池优化"列表页（用户自己找本应用）
+ *   ③ 跳到应用详情页（一定有，兜底）
+ */
+fun openBatterySettings(ctx: android.content.Context) {
+    // ① 请求豁免
+    try {
+        ctx.startActivity(
+            android.content.Intent(
+                android.provider.Settings
+                    .ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+            ).apply {
+                data = android.net.Uri.parse("package:${ctx.packageName}")
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+        return
+    } catch (_: Exception) {
+    }
+
+    // ② 电池优化列表
+    try {
+        ctx.startActivity(
+            android.content.Intent(
+                android.provider.Settings
+                    .ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
+            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+        return
+    } catch (_: Exception) {
+    }
+
+    // ③ 应用详情页（openAppSettings 里还有一层兜底）
+    openAppSettings(ctx)
 }

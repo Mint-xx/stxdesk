@@ -68,6 +68,11 @@
             android:supportsPictureInPicture="true" />
 
         <activity
+            android:name=".ui.screen.LogActivity"
+            android:exported="false"
+            android:label="运行日志" />
+
+        <activity
             android:name=".ui.screen.DiagnosticsActivity"
             android:exported="false"
             android:label="自检与修复" />

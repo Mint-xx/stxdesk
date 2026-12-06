@@ -17,6 +17,8 @@ class StxApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // ★ 日志必须先初始化 —— 后面任何一步崩了都能留下线索
+        com.stxdesk.remote.util.AppLog.init(this)
         createChannels()
         installCrashHandler()
     }

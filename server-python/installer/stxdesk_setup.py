@@ -43,7 +43,7 @@ from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "stxdesk"
 APP_DESC = "P2P 远程控制 · 手机控制电脑"
-APP_VER = "0.1.2"
+APP_VER = "0.1.3"
 APP_EXE = "stxdesk-host.exe"
 PUBLISHER = "Mint-xx"
 REG_UNINST = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\stxdesk"
@@ -642,15 +642,73 @@ class Installer:
         threading.Thread(target=self._do_install, args=(target,),
                          daemon=True).start()
 
+
+    def _kill_running(self) -> int:
+        """结束正在运行的 stxdesk-host.exe。返回结束的数量。
+
+        用 taskkill 而不是 psutil：
+          · 不引入额外依赖（psutil 打包会多 3 MB）
+          · taskkill /F 是系统自带，权限行为可预期
+          · 返回码 0 = 至少杀了一个
+        """
+        try:
+            r = subprocess.run(
+                ["taskkill", "/F", "/IM", APP_EXE],
+                capture_output=True, timeout=15,
+                creationflags=CREATE_NO_WINDOW)
+            out = (r.stdout or b"").decode("gbk", "replace")
+            # taskkill 成功时会列一行"成功: 已终止进程"
+            if r.returncode == 0 and ("成功" in out or "SUCCESS" in out
+                                      or "success" in out.lower()):
+                return 1
+            # 进程本来就没在跑 → 返回码 128，不算失败
+            return 0
+        except Exception as e:
+            log("kill running failed: %s" % e)
+            return 0
+
     def _do_install(self, target: str):
         try:
             saved_cfg = self._backup_userdata(target)
+
+            # ---- 先杀主程序
+            #
+            # 为什么必须在解压之前
+            # ====================
+            # 用户在"程序正在运行"的状态下升级时，stxdesk-host.exe
+            # 被 Windows 锁住，zipfile.extract() 会抛 PermissionError。
+            # 而早期版本用 `except: pass` 吞掉异常 → 文件没覆盖、
+            # 但注册表照写 → 用户看到"已装 0.1.2"实际还是 0.1.1。
+            #
+            # taskkill 之后要等一会儿让文件句柄真正释放，
+            # 不能立刻解压（Windows 的文件锁有几百毫秒延迟）。
+            self.status("正在关闭正在运行的程序…", 2)
+            killed = self._kill_running()
+            if killed:
+                log("killed %d running process(es)" % killed)
+                time.sleep(1.5)
 
             self.status("正在创建目录…", 3)
             os.makedirs(target, exist_ok=True)
 
             self.status("正在解压文件…", 6)
-            self._extract(target)
+            failed = self._extract(target)
+
+            # ---- 关键文件校验
+            #
+            # 如果主程序没解出来（被占用/权限/磁盘满），
+            # 必须整体判定失败，绝不能继续写注册表 ——
+            # 那正是"注册表说 0.1.2、实际是 0.1.1"的成因。
+            main_exe = os.path.join(target, APP_EXE)
+            if not os.path.exists(main_exe):
+                raise RuntimeError(
+                    "主程序解压失败，安装中止。\n\n"
+                    "可能原因：\n"
+                    "  · stxdesk-host.exe 仍被占用（请手动结束进程后重试）\n"
+                    "  · 磁盘空间不足（需要约 450 MB）\n"
+                    "  · 目标目录没有写入权限")
+            if failed:
+                log("extract failed files: %s" % failed[:10])
 
             if saved_cfg:
                 self.status("正在恢复设备号与访问码…", 72)
@@ -663,6 +721,19 @@ class Installer:
             if self.var_desk.get():
                 self._desktop_shortcut(target)
             self._startmenu_shortcuts(target)
+
+            # ---- 校验：装进去的版本必须等于安装包版本
+            self.status("正在校验安装结果…", 88)
+            actual, ok_ver = self._verify_installed_version(target)
+            if not ok_ver:
+                raise RuntimeError(
+                    "安装校验失败！\n\n"
+                    "安装包里是 v%s，但安装目录里读到 v%s。\n\n"
+                    "文件可能没有正确覆盖（被占用/权限不足）。\n"
+                    "请手动结束 stxdesk-host.exe 后重试。\n\n"
+                    "目标目录：%s"
+                    % (APP_VER, actual or "（读不到）", target))
+            log("version verified: %s" % actual)
 
             self.status("正在注册到「应用和功能」…", 90)
             self._register(target)
@@ -741,7 +812,16 @@ class Installer:
             except Exception:
                 pass
 
-    def _extract(self, target: str):
+    def _extract(self, target: str) -> list:
+        """解压 payload。返回失败的文件名列表（空 = 全部成功）。
+
+        ★ 不再 `except: pass`
+        ---------------------
+        早期版本吞掉所有解压异常，导致"文件被占用 → 跳过 →
+        注册表照写"这个严重 bug。现在把失败收集起来，
+        由调用方决定是否中止。
+        """
+        failed = []
         with zipfile.ZipFile(self.payload) as z:
             names = z.namelist()
             total = max(1, len(names))
@@ -751,12 +831,90 @@ class Installer:
                 if n in ("data/config.json",) or n.startswith("data/logs/"):
                     continue
                 try:
+                    # ★ 先删旧文件再解压
+                    #
+                    # zipfile.extract 的行为是"写入覆盖"，但 Windows 上
+                    # 如果目标文件带只读属性或被映射，写入会失败。
+                    # 显式删掉能规避只读属性问题（权限不足时照样抛，
+                    # 但那种情况会进 failed 列表被报出来）。
+                    dest = os.path.join(target, n.replace("/", os.sep))
+                    if os.path.isfile(dest):
+                        try:
+                            os.chmod(dest, 0o666)
+                            os.remove(dest)
+                        except Exception:
+                            pass
                     z.extract(n, target)
-                except Exception:
-                    pass
+                except Exception as e:
+                    failed.append("%s (%s)" % (n, e))
                 if i % 25 == 0:
                     self.status("正在解压… %d/%d" % (i, total),
-                                6 + int(64 * i / total))
+                                6 + int(60 * i / total))
+        return failed
+
+
+    def _probe_version_via_health(self, exe: str, timeout: float = 12.0):
+        """启一个临时实例查 /health 拿版本号。
+
+        ★ 为什么不用 `--inspect`
+        ------------------------
+        `--inspect` 用 print() 输出 JSON，但 windowed exe（console=False）
+        的 `sys.stdout` 是 None，print 静默丢弃 → 读到空。
+
+        改用 HTTP：`--headless` 会起信令服务，/health 返回
+        config.VERSION（权威值，不是解析出来的）。
+
+        端口用高位随机数避免和主程序冲突。
+        """
+        import random
+        import urllib.request
+        import json as _json
+
+        port = random.randint(40000, 60000)
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                [exe, "--headless", "--port", str(port),
+                 "--seconds", "25"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW)
+
+            deadline = time.time() + timeout
+            url = "http://127.0.0.1:%d/health" % port
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    return ""      # 进程已退出，起不来
+                try:
+                    with urllib.request.urlopen(url, timeout=1.5) as r:
+                        d = _json.loads(r.read().decode("utf-8"))
+                        return str(d.get("version") or "")
+                except Exception:
+                    time.sleep(0.4)
+            return ""
+        except Exception as e:
+            log("probe version failed: %s" % e)
+            return ""
+        finally:
+            try:
+                if proc is not None and proc.poll() is None:
+                    subprocess.run(
+                        ["taskkill", "/F", "/PID", str(proc.pid)],
+                        capture_output=True, timeout=10,
+                        creationflags=CREATE_NO_WINDOW)
+            except Exception:
+                pass
+
+    def _verify_installed_version(self, target: str) -> tuple:
+        """校验安装目录里 exe 的实际版本。
+
+        @return (实际版本, 是否与 APP_VER 一致)
+        """
+        exe = os.path.join(target, APP_EXE)
+        if not os.path.exists(exe):
+            return "", False
+        v = self._probe_version_via_health(exe)
+        return v, (v == APP_VER)
 
     def _write_uninstaller(self, target: str):
         """卸载器 = 复制安装器自身，用 --uninstall 参数触发。
@@ -766,7 +924,7 @@ class Installer:
           而且没有图标、闪黑框。复制自身零成本且有图标。
         """
         me = sys.executable if getattr(sys, "frozen", False) else None
-        dst = os.path.join(target, "Uninstall.exe")
+        dst = os.path.join(target, "unstxdesk.exe")
         if me and os.path.exists(me):
             try:
                 shutil.copy2(me, dst)
@@ -835,7 +993,7 @@ class Installer:
             import winreg
             k = winreg.CreateKey(winreg.HKEY_CURRENT_USER, REG_UNINST)
             exe = os.path.join(target, APP_EXE)
-            unins = os.path.join(target, "Uninstall.exe")
+            unins = os.path.join(target, "unstxdesk.exe")
             if not os.path.exists(unins):
                 unins = os.path.join(target, "Uninstall.bat")
             winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ,
@@ -1142,6 +1300,53 @@ def main():
     return 0
 
 
+def _probe_version_static(target: str) -> str:
+    """起临时实例查 /health 拿版本（模块级，供 _silent_install 用）。
+
+    为什么要模块级而不是复用 Installer 的方法：
+      _silent_install 是无界面路径，不构造 Installer 对象。
+      复制一份小函数比搞复杂的继承干净。
+    """
+    import random
+    import urllib.request
+    import json as _json
+
+    exe = os.path.join(target, APP_EXE)
+    if not os.path.exists(exe):
+        return ""
+
+    port = random.randint(40000, 60000)
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [exe, "--headless", "--port", str(port), "--seconds", "25"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW)
+        deadline = time.time() + 12.0
+        url = "http://127.0.0.1:%d/health" % port
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                return ""
+            try:
+                with urllib.request.urlopen(url, timeout=1.5) as r:
+                    return str(_json.loads(
+                        r.read().decode("utf-8")).get("version") or "")
+            except Exception:
+                time.sleep(0.4)
+        return ""
+    except Exception:
+        return ""
+    finally:
+        try:
+            if proc is not None and proc.poll() is None:
+                subprocess.run(
+                    ["taskkill", "/F", "/PID", str(proc.pid)],
+                    capture_output=True, timeout=10,
+                    creationflags=CREATE_NO_WINDOW)
+        except Exception:
+            pass
+
+
 def _silent_install(payload: str, target: str) -> bool:
     """无界面安装（返回是否成功）。
 
@@ -1218,6 +1423,64 @@ def _silent_install(payload: str, target: str) -> bool:
             L("registry ok")
         except Exception as e:
             L("registry fail: %s" % e)
+
+        # ---- 补齐交互模式做的事
+        #
+        # 早期 _silent_install 只做解压 + 注册表，漏了卸载器 /
+        # 快捷方式 / 版本校验 —— 用户装完发现"没有卸载程序"。
+        # 两条安装路径行为必须一致。
+
+        # 1) 卸载器 = 复制安装器自身
+        try:
+            me = (sys.executable
+                  if getattr(sys, "frozen", False) else None)
+            unins = os.path.join(target, "unstxdesk.exe")
+            if me and os.path.exists(me):
+                shutil.copy2(me, unins)
+                L("uninstaller: unstxdesk.exe (%s)"
+                  % os.path.exists(unins))
+            else:
+                L("uninstaller: skipped (not frozen)")
+        except Exception as e:
+            L("uninstaller fail: %s" % e)
+
+        # 2) 桌面快捷方式
+        try:
+            desk = os.path.join(os.environ.get("USERPROFILE", ""),
+                                "Desktop")
+            exe = os.path.join(target, APP_EXE)
+            if desk and os.path.isdir(desk):
+                lnk = os.path.join(desk, APP_NAME + ".lnk")
+                ps_script = (
+                    "$ws = New-Object -ComObject WScript.Shell; "
+                    "$sc = $ws.CreateShortcut('" + lnk + "'); "
+                    "$sc.TargetPath = '" + exe + "'; "
+                    "$sc.WorkingDirectory = '" + target + "'; "
+                    "$sc.Save()")
+                subprocess.run(
+                    ["powershell", "-NoProfile",
+                     "-ExecutionPolicy", "Bypass",
+                     "-Command", ps_script],
+                    capture_output=True, timeout=30,
+                    creationflags=CREATE_NO_WINDOW)
+                L("shortcut: %s" % os.path.exists(lnk))
+        except Exception as e:
+            L("shortcut fail: %s" % e)
+
+        # 3) 版本校验 —— 装进去的必须等于安装包版本
+        #
+        # 用 /health 探测而不是 --inspect：
+        # windowed exe 的 sys.stdout 是 None，print 会被静默丢弃。
+        try:
+            v = _probe_version_static(target)
+            L("installed version: %s (expect %s)" % (v, APP_VER))
+            if v and v != APP_VER:
+                L("RESULT: VERSION MISMATCH %s != %s" % (v, APP_VER))
+                return False
+            if not v:
+                L("WARN: version probe returned empty (health timeout)")
+        except Exception as e:
+            L("verify fail: %s" % e)
 
         ok = os.path.exists(os.path.join(target, APP_EXE))
         L("RESULT: %s" % ("OK" if ok else "main exe missing"))
