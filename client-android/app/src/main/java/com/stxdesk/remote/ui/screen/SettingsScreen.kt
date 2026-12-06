@@ -258,23 +258,49 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
                     // 现在：空输入直接拒绝保存并给出提示，
                     // 必须显式点「恢复默认」才会清空。
                     val finalHost = hostDraft.trim()
+                    // ★★★ 数据链路日志（用户要求必须能在 Logcat 看到）
+                    android.util.Log.d("SETTINGS",
+                        "Saving host: [$finalHost] port=[$portDraft] " +
+                        "tls=[$tlsDraft]")
+                    com.stxdesk.remote.util.AppLog.i("SETTINGS",
+                        "Saving host = [$finalHost]")
                     if (finalHost.isBlank()) {
                         updateMsg = "服务器地址不能为空。" +
                             "请填入域名或 IP；如果要清空请点「恢复默认」。"
                     } else {
-                        val finalPort = portDraft.toIntOrNull() ?: defaultPort
+                        // 用户可能把端口写进 host 了，这里提取一次
+                        val portFromInput =
+                            store.extractPort(finalHost)
+                        val finalPort = if (portFromInput in 1..65535) {
+                            portFromInput
+                        } else {
+                            portDraft.toIntOrNull() ?: defaultPort
+                        }
+                        val cleaned = store.cleanHost(finalHost)
+                        android.util.Log.d("SETTINGS",
+                            "cleaned=[$cleaned] portFromInput=$portFromInput " +
+                            "finalPort=$finalPort")
                         scope.launch {
-                            store.setHost(finalHost)
+                            store.setHost(cleaned)
                             store.setPort(finalPort)
                             store.setTls(tlsDraft)
+                            // 回读确认
+                            val back = store.snapshot()
+                            android.util.Log.d("SETTINGS",
+                                "after save: host=[${back.host}] " +
+                                "port=${back.port} tls=${back.tls}")
+                            com.stxdesk.remote.util.AppLog.i("SETTINGS",
+                                "Saved. Readback host=[${back.host}] " +
+                                "port=${back.port}")
                         }
                         s = s.copy(
-                            host = finalHost,
+                            host = cleaned,
                             port = finalPort,
                             tls = tlsDraft,
                         )
-                        hostDraft = finalHost
-                        updateMsg = "已保存：$finalHost:$finalPort"
+                        hostDraft = cleaned
+                        portDraft = finalPort.toString()
+                        updateMsg = "已保存：$cleaned:$finalPort"
                         hostDirty = false
                     }
                 }

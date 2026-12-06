@@ -1026,6 +1026,28 @@ class RemoteVideoActivity : ComponentActivity() {
     private fun BuildUi() {
         ClipPanelStates()
 
+        // ★★ Compose 层 BackHandler（双保险）
+        //
+        // 已有 onBackPressedDispatcher.addCallback，但那是 Activity 层。
+        // 如果某个 Compose 组件（如全屏 Box 或 Dialog）消费了返回事件，
+        // Activity 的回调就拿不到 —— 用户表现为"物理返回键没反应"。
+        //
+        // Compose 的 BackHandler 优先级更高（注册在 Composition 里），
+        // 这里再加一层，保证任何状态下都能退。
+        androidx.activity.compose.BackHandler(enabled = true) {
+            if (showPowerPanel || showMonitorPanel || showFilePanel ||
+                showTerminal || showDevices
+            ) {
+                showPowerPanel = false
+                showMonitorPanel = false
+                showFilePanel = false
+                showTerminal = false
+                showDevices = false
+            } else {
+                finishSession()
+            }
+        }
+
         Box(Modifier.fillMaxSize().background(Color.Black)) {
 
             // ---- 视频层
@@ -1065,6 +1087,37 @@ class RemoteVideoActivity : ComponentActivity() {
 
             if (!inPip) {
                 if (showTopBar) TopBar() else TopBarCollapsed()
+            }
+
+            // ★★★ 全局保底退路
+            //
+            // 用户反馈"卡死无返回，只能大退"。
+            //
+            // 根因：连接处于 CONNECTING / OFFERING 等中间状态时，
+            // `when (linkState)` 走到 `else -> Unit`，屏幕上
+            // **既没有遮罩也没有任何按钮** —— 只剩视频层（黑屏）。
+            // 虽然物理返回键能退，但用户不知道，感觉就是卡死。
+            //
+            // 这里放一个常驻的左上角小按钮：任何状态下都可点，
+            // 非 CONNECTED 时显示（连上了就不挡视线，顶栏有返回）。
+            if (!inPip && linkState != LinkState.CONNECTED) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .padding(12.dp)
+                        .background(
+                            Color(0xB312161C),
+                            RoundedCornerShape(20.dp))
+                        .clickable { finishSession() }
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        "← 返回",
+                        color = Pal.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
             }
 
             if (!inPip && linkState == LinkState.CONNECTED &&

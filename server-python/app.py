@@ -609,19 +609,86 @@ def _main_impl():
                 pass
         return 0 if not (r.get("hard_fail") or []) else 1
 
-    # ---- 权限：只记录，不强制
+    # ---- 权限与防火墙：同步强制执行
     #
-    # 早期版本强制要求管理员（uac_admin + ensure_admin 提权重启）。
-    # 副作用太大：
-    #   · 拖拽文件失效（UIPI 隔离）
-    #   · 更新替换文件失败（管理员进程锁住的句柄杀不掉）
-    #   · 安全软件报警
-    #   · 每次启动弹 UAC
+    # ★ 用户明确要求「程序默认以管理员权限打开，防火墙强制放行」
     #
-    # 现在改为普通权限运行。需要管理员的单项功能
-    # （防火墙规则、计划任务自启）在用到时提示用户，
-    # 不做成启动门槛。
+    # build.spec 已加 uac_admin=True，所以双击启动就是管理员。
+    # 这里在启动最前面**同步**执行 netsh（不用线程、不用异步），
+    # 执行完立刻打印结果 —— 用户要能在日志里看到成功/失败。
+    #
+    # 为什么必须同步：
+    #   如果放线程里异步跑，主窗口先显示出来了，用户看到"没放行"
+    #   的假象；而同步跑虽然多花 1~2 秒，但保证服务开始监听时
+    #   规则已经存在，不会漏掉第一个连接。
     _boot_trace("admin-check", admin=is_admin())
+
+    if is_admin():
+        try:
+            import subprocess as _sp
+            from config import CFG as _C
+            _port = int(_C.get("port"))
+            _exe = (sys.executable if getattr(sys, "frozen", False)
+                    else os.path.abspath(sys.argv[0]))
+            _CK = 0x08000000      # CREATE_NO_WINDOW
+            _ok = 0
+            _total = 0
+
+            # 规则清单：程序级 + TCP + UDP
+            _rules = [
+                ["netsh", "advfirewall", "firewall", "add", "rule",
+                 "name=stxdesk", "dir=in", "action=allow",
+                 "program=%s" % _exe, "enable=yes", "profile=any"],
+                ["netsh", "advfirewall", "firewall", "add", "rule",
+                 "name=stxdesk-TCP-%d" % _port, "dir=in", "action=allow",
+                 "protocol=TCP", "localport=%d" % _port,
+                 "enable=yes", "profile=any"],
+                ["netsh", "advfirewall", "firewall", "add", "rule",
+                 "name=stxdesk-UDP-%d" % _port, "dir=in", "action=allow",
+                 "protocol=UDP", "localport=%d" % _port,
+                 "enable=yes", "profile=any"],
+            ]
+            # 先删同名（netsh add 对已存在的规则不报错也不更新）
+            for _n in ("stxdesk", "stxdesk-TCP-%d" % _port,
+                       "stxdesk-UDP-%d" % _port):
+                try:
+                    _sp.run(["netsh", "advfirewall", "firewall", "delete",
+                             "rule", "name=%s" % _n],
+                            capture_output=True, timeout=15,
+                            creationflags=_CK)
+                except Exception:
+                    pass
+
+            for _cmd in _rules:
+                _total += 1
+                _name = [a for a in _cmd if a.startswith("name=")]
+                try:
+                    _r = _sp.run(_cmd, capture_output=True, timeout=20,
+                                 creationflags=_CK)
+                    _out = ((_r.stdout or b"") +
+                            (_r.stderr or b"")).decode("gbk", "replace")
+                    if _r.returncode == 0:
+                        _ok += 1
+                        _boot_trace("fw-add-ok", rule=_name)
+                        print("[fw] %s -> OK" % _name)
+                    else:
+                        _boot_trace("fw-add-fail", rule=_name,
+                                    out=_out.strip()[:120])
+                        print("[fw] %s -> FAIL rc=%d %s"
+                              % (_name, _r.returncode, _out.strip()[:120]))
+                except Exception as _e:
+                    _boot_trace("fw-add-exc", rule=_name, err=str(_e))
+                    print("[fw] %s -> EXCEPTION %s" % (_name, _e))
+
+            _boot_trace("fw-summary", ok=_ok, total=_total, port=_port)
+            print("[fw] 防火墙规则 %d/%d 已放行（端口 %d）"
+                  % (_ok, _total, _port))
+        except Exception as _e:
+            _boot_trace("fw-block-failed", err=str(_e))
+            print("[fw] 自动放行失败：%s" % _e)
+    else:
+        _boot_trace("fw-skip", reason="not admin")
+        print("[fw] 非管理员，跳过防火墙放行")
 
     _boot_trace("dpi")
     set_dpi_aware()

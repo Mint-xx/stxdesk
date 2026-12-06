@@ -110,6 +110,30 @@ class SignalingClient(private val scope: CoroutineScope) {
         //   1) host 空白
         //   2) host 里混进了协议前缀（用户从浏览器地址栏复制）
         //   3) 端口越界
+        // ★★★ 数据链路日志：证明实际拿到的值是什么
+        //
+        // 用户反馈"填了域名但报 host is blank"。这一行日志能立刻
+        // 区分三种情况：
+        //   a) hostRaw 为空     -> 设置没存进去（数据链路问题）
+        //   b) hostRaw 有值但 hostNow 为空 -> 清洗逻辑吃掉了一切（bug）
+        //   c) 两个都有值       -> 连接失败是网络/服务端问题
+        android.util.Log.d("CONNECT", "=== connect() begin ===")
+        android.util.Log.d("CONNECT", "Received host = [${target.host}]")
+        android.util.Log.d("CONNECT",
+            "effectiveHost = [${target.effectiveHost}]")
+        android.util.Log.d("CONNECT",
+            "port=${target.port} portFromHost=${target.portFromHost} " +
+            "effectivePort=${target.effectivePort}")
+        android.util.Log.d("CONNECT",
+            "tls=${target.tls} tlsFromHost=${target.tlsFromHost}")
+        android.util.Log.d("CONNECT", "wsUrl = [${target.wsUrl}]")
+        android.util.Log.d("CONNECT",
+            "deviceId=[${target.deviceId}] pinLen=${target.pin.length}")
+        com.stxdesk.remote.util.AppLog.i("CONNECT",
+            "Received host = [${target.host}] -> " +
+            "effective=[${target.effectiveHost}] " +
+            "wsUrl=[${target.wsUrl}]")
+
         val hostNow = target.effectiveHost
         if (hostNow.isBlank()) {
             Log.w(TAG, "connect aborted: blank host")
@@ -125,14 +149,6 @@ class SignalingClient(private val scope: CoroutineScope) {
                 "端口不合法（${target.effectivePort}），请到设置页改成 1~65535"))
             return
         }
-        // 用户可能把 ws:// 或 https:// 一起粘进来
-        if (hostNow.contains("://")) {
-            Log.w(TAG, "connect aborted: host contains scheme")
-            emit(SignalEvent.Err("badhost",
-                "地址不要带 ws:// 或 https:// 前缀，只填域名或 IP"))
-            return
-        }
-
         val req = try {
             Request.Builder().url(target.wsUrl).build()
         } catch (e: Exception) {

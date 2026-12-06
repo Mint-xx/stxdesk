@@ -43,7 +43,7 @@ from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "stxdesk"
 APP_DESC = "P2P 远程控制 · 手机控制电脑"
-APP_VER = "0.1.9"
+APP_VER = "0.1.10"
 APP_EXE = "stxdesk-host.exe"
 
 
@@ -341,8 +341,10 @@ class Installer:
 
         self.root = tk.Tk()
         self.root.title("%s 安装程序" % APP_NAME)
-        self.root.geometry("640x660")
-        self.root.resizable(False, False)
+        # 窗口尺寸（用户要求缩小：原 640x660 太占屏）
+        self.root.geometry("600x460")
+        self.root.minsize(560, 420)
+        self.root.resizable(True, True)
         self.root.configure(bg=C_BG)
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
         self._center()
@@ -1415,11 +1417,18 @@ def _silent_install(payload: str, target: str) -> bool:
         #   1) 试 taskkill，检查返回码
         #   2) 失败则用 wmic 再试一次（不同 API，有时能过）
         #   3) 还失败 → 明确报错让用户手动关，不要静默跳过
+        #
+        # ★ 踩过的坑：这里原来写 `if _is_win():`，但安装器模块里
+        #   从来没有定义过 `_is_win`（那是 diagnostics.py 的函数）。
+        #   结果整个 kill 块被 `except` 吞掉，日志只留一行
+        #   "kill block fail: name '_is_win' is not defined"，
+        #   主程序没被杀 → 162 个 .pyd 全是 Permission denied。
+        #   现在直接用 sys.platform 判断，不依赖外部函数。
         try:
-            if _is_win():
+            if sys.platform == "win32":
                 stopped = False
                 for cmd in (
-                    ["taskkill", "/F", "/F", "/IM", APP_EXE],
+                    ["taskkill", "/F", "/IM", APP_EXE],
                     ["wmic", "process", "where",
                      "name='%s'" % APP_EXE, "call", "terminate"],
                 ):
@@ -1454,13 +1463,13 @@ def _silent_install(payload: str, target: str) -> bool:
                         pass
                     if still:
                         L("RESULT: FAIL 无法结束正在运行的 %s" % APP_EXE)
-                        L("  原因：它以管理员权限运行，而安装器是普通权限")
-                        L("  请手动结束该进程（任务管理器），或用管理员"
-                          "身份运行安装器，然后重试")
+                        L("  请手动结束该进程（任务管理器）后重试")
                         return False
                     L("no running process found, continue")
         except Exception as e:
+            import traceback
             L("kill block fail: %s" % e)
+            L(traceback.format_exc()[:400])
 
         os.makedirs(target, exist_ok=True)
 

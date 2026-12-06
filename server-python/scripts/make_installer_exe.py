@@ -195,6 +195,14 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=[r'{icon}'],
+    # ★ 安装器必须也提权
+    #
+    # v0.1.7 踩过的坑：主程序是 requireAdministrator，安装器是普通权限，
+    # 导致 taskkill 被拒（Access denied），_internal 下 162 个 .pyd
+    # 因文件锁解压失败（3173 只剩 3011），用户装完起不来。
+    #
+    # 主程序和安装器的权限级别必须一致。
+    uac_admin=True,
 )
 '''
 

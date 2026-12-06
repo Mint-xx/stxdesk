@@ -227,6 +227,18 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=ICON,
+    # ★ 要求管理员权限（用户明确要求「程序默认以管理员权限打开」）
+    #
+    # 为什么最终又加回来：
+    #   键鼠注入（SendInput）在普通权限下会被 UIPI 拦截，
+    #   防火墙规则写不进去，黑屏防窥的 SC_MONITORPOWER 也会被挡。
+    #   这些是远控的核心能力，没有管理员就等于残废。
+    #
+    # ⚠️ 代价（必须同时处理，否则会重演 v0.1.7 的 162 文件解压失败）：
+    #   · 安装器必须也提权，否则它杀不掉管理员权限的主程序，
+    #     _internal 下的 .pyd 会因文件锁解压失败
+    #   · 更新程序必须能处理管理员进程的退出
+    uac_admin=True,
 )
 
 # ★ onedir 的关键：zipfiles（含 base_library.zip）必须交给 COLLECT。
