@@ -226,6 +226,37 @@ fun HomeScreen(
             if (c.host.isNotBlank()) host = c.host
             port = c.port.toString()
             tls = c.tls
+
+            // ★ 扫码得到的 host/port 必须落盘
+            //
+            // 早期只填进界面变量，用户扫完码如果没点连接就退出，
+            // 下次打开设置页又变成空的（因为 DataStore 里没有）。
+            // 用户会以为"扫码没生效"。
+            //
+            // 这里把二维码里的完整信息写进 DataStore：
+            //   · host / port / tls  → 设置页和后续连接都用它
+            //   · deviceId / pin     → 首页预填 + 「我的设备」记录
+            if (c.host.isNotBlank()) {
+                runCatching {
+                    store.setHost(c.host)
+                    store.setPort(c.port)
+                    store.setTls(c.tls)
+                }
+                com.stxdesk.remote.util.AppLog.i("SCAN",
+                    "imported host=${c.host}:${c.port} tls=${c.tls}")
+            }
+            // 顺便存一条设备记录（带 pin），下次点一下就能连
+            runCatching {
+                store.saveTarget(
+                    Target(
+                        host = c.host.ifBlank { host },
+                        port = c.port,
+                        tls = c.tls,
+                        deviceId = c.deviceId,
+                        pin = c.pin.ifBlank { pin },
+                    )
+                )
+            }
         }
         onConsumeUri()
     }

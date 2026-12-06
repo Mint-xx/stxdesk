@@ -532,7 +532,32 @@ def _main_impl():
                     help="配合 --diagnose 使用：自检后自动修复")
     ap.add_argument("--show-code", action="store_true",
                     help="打印设备号与访问码后退出")
+    # ★ 提权子进程专用：只加防火墙规则然后退出
+    #
+    # 主程序是普通权限（asInvoker），写不了防火墙规则。
+    # 需要时用 ShellExecuteW(..., "runas", ..., "--fw-fix PORT")
+    # 拉起一个极小的提权实例，它只做这一件事。
+    # 结果写 %TEMP%\stxdesk-fw.log，父进程轮询读取。
+    ap.add_argument("--fw-fix", type=int, default=0, metavar="PORT",
+                    help="（内部）以管理员身份添加防火墙规则后退出")
     args = ap.parse_args()
+
+    # ---- --fw-fix：提权子进程入口，最先处理
+    if args.fw_fix:
+        try:
+            import diagnostics
+            return diagnostics.fw_fix_main(int(args.fw_fix))
+        except Exception as e:
+            try:
+                import traceback
+                p = os.path.join(tempfile.gettempdir(), "stxdesk-fw.log")
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("BOOT EXCEPTION: %s\n%s\nRESULT: FAIL\nDONE\n"
+                            % (e, traceback.format_exc()))
+            except Exception:
+                pass
+            return 1
+
 
     # ---- 这几个是"跑完就退"的运维命令，不需要 DPI / GUI
     if args.show_code:

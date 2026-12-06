@@ -123,9 +123,21 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
 
     LaunchedEffect(Unit) {
         s = store.snapshot()
-        hostDraft = s.host.ifBlank { defaultHost }
-        portDraft = (if (s.host.isBlank()) defaultPort else s.port).toString()
-        tlsDraft = if (s.host.isBlank()) defaultTls else s.tls
+        // ★ 有值必须原样展示，绝不用默认值覆盖
+        //
+        // 早期写法：`hostDraft = s.host.ifBlank { defaultHost }`
+        // 当 defaultHost 为空（BuildConfig.DEFAULT_SIGNAL_HOST = ""）时
+        // 用户明明存了域名，输入框却显示空 —— 看起来像"没保存"。
+        //
+        // 而且保存按钮的判定是 `hostDirty`，用户看到空框又改一次，
+        // 反而把真实的磁盘数据覆盖成空。
+        //
+        // 正确逻辑：
+        //   磁盘有值  → 直接展示磁盘值
+        //   磁盘为空  → 展示空（占位符提示用户在 placeholder 里看）
+        hostDraft = s.host
+        portDraft = s.port.toString()
+        tlsDraft = s.tls
         loaded = true
     }
 
@@ -165,7 +177,17 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
                     hostDirty = true
                 },
                 label = { Text("域名 / IP", fontSize = 11.sp) },
-                placeholder = { Text(defaultHost, fontSize = 13.sp) },
+                // ★ placeholder 给具体示例
+                //
+                // 出厂 SIGNAL_HOST 是空串（绝不写死历史域名），
+                // 所以 placeholder 必须给出用户能照着填的样例，
+                // 否则他看到空框完全不知道该填什么。
+                placeholder = {
+                    Text(
+                        "stxdesk.yourdomain.com 或 192.168.1.100",
+                        fontSize = 12.sp,
+                    )
+                },
                 singleLine = true,
                 textStyle = TextStyle(
                     color = Pal.TextPrimary, fontSize = 14.sp,
@@ -227,25 +249,34 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
                     enabled = hostDirty,
                     modifier = Modifier.weight(1f),
                 ) {
-                    val finalHost =
-                        hostDraft.trim().ifBlank { "" }        // 空 = 恢复默认
-                    val finalPort = portDraft.toIntOrNull() ?: defaultPort
-                    scope.launch {
-                        store.setHost(finalHost)
-                        store.setPort(finalPort)
-                        store.setTls(tlsDraft)
-                    }
-                    s = s.copy(
-                        host = finalHost,
-                        port = finalPort,
-                        tls = tlsDraft,
-                    )
+                    // ★ 空格不再静默清空
+                    //
+                    // 早期：`hostDraft.trim().ifBlank { "" }` —— 用户
+                    // 不小心删光再点保存，磁盘数据就被空串覆盖了，
+                    // 之后连接报 `Invalid URL host: ""`。
+                    //
+                    // 现在：空输入直接拒绝保存并给出提示，
+                    // 必须显式点「恢复默认」才会清空。
+                    val finalHost = hostDraft.trim()
                     if (finalHost.isBlank()) {
-                        hostDraft = defaultHost
-                        portDraft = defaultPort.toString()
-                        tlsDraft = defaultTls
+                        updateMsg = "服务器地址不能为空。" +
+                            "请填入域名或 IP；如果要清空请点「恢复默认」。"
+                    } else {
+                        val finalPort = portDraft.toIntOrNull() ?: defaultPort
+                        scope.launch {
+                            store.setHost(finalHost)
+                            store.setPort(finalPort)
+                            store.setTls(tlsDraft)
+                        }
+                        s = s.copy(
+                            host = finalHost,
+                            port = finalPort,
+                            tls = tlsDraft,
+                        )
+                        hostDraft = finalHost
+                        updateMsg = "已保存：$finalHost:$finalPort"
+                        hostDirty = false
                     }
-                    hostDirty = false
                 }
                 ActionChip("恢复默认", modifier = Modifier.weight(1f)) {
                     // ★ 恢复出厂值

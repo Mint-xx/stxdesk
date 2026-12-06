@@ -40,6 +40,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import typing as t
 from pathlib import Path
@@ -386,73 +387,214 @@ def _has_port_rule(port: int, proto: str) -> bool:
     return rc == 0 and name in out
 
 
-def ensure_firewall(port: int) -> dict:
-    """确保防火墙规则存在（幂等）。
+def firewall_rules(port: int, exe: str = "") -> list:
+    """要添加的防火墙规则清单（参数列表）。
+
+    单独抽出来是为了让提权子进程能复用同一份定义 ——
+    两处不一致是最容易漏的地方。
+    """
+    exe = exe or exe_path()
+    return [
+        # 程序级：覆盖所有端口，最省事，也最不容易因端口变化失效
+        ["netsh", "advfirewall", "firewall", "add", "rule",
+         "name=%s" % APP_NAME,
+         "dir=in", "action=allow", "program=%s" % exe,
+         "enable=yes", "profile=any"],
+        # 端口级 TCP
+        ["netsh", "advfirewall", "firewall", "add", "rule",
+         "name=%s-TCP-%d" % (APP_NAME, port),
+         "dir=in", "action=allow", "protocol=TCP",
+         "localport=%d" % port, "enable=yes", "profile=any"],
+        # 端口级 UDP（WebRTC 的 ICE/SRTP 必须 UDP）
+        ["netsh", "advfirewall", "firewall", "add", "rule",
+         "name=%s-UDP-%d" % (APP_NAME, port),
+         "dir=in", "action=allow", "protocol=UDP",
+         "localport=%d" % port, "enable=yes", "profile=any"],
+    ]
+
+
+def _fw_delete_names(port: int) -> list:
+    return [APP_NAME,
+            "%s-TCP-%d" % (APP_NAME, port),
+            "%s-UDP-%d" % (APP_NAME, port)]
+
+
+def _apply_fw_as_admin(port: int) -> dict:
+    """真正执行 netsh（要求当前进程已是管理员）。
+
+    每一步都捕获 stdout + stderr 写日志 —— 失败时用户能直接看到
+    netsh 到底说了什么（"访问被拒绝" / "没有与指定标准相符的规则" 等）。
+    """
+    if not is_admin():
+        return {"ok": False, "need_admin": True,
+                "detail": "当前进程不是管理员"}
+
+    # 先删同名规则：netsh add 在同名规则存在时**不报错也不更新**，
+    # 用户改过端口后旧规则（老端口）还在，新端口没放行。
+    for n in _fw_delete_names(port):
+        rc, out = _run(["netsh", "advfirewall", "firewall", "delete",
+                        "rule", "name=%s" % n])
+        # 规则不存在时 rc != 0 是正常的，只记 debug
+        log.debug("[fw] delete %s -> rc=%d %s", n, rc, out[-120:])
+
+    actions = []
+    for args in firewall_rules(port):
+        rule_name = next((a for a in args if a.startswith("name=")), "?")
+        rc, out = _run(args)
+        tail = (out or "").strip().replace("\r", " ").replace("\n", " ")
+        if rc == 0:
+            log.info("[fw] add %s -> OK", rule_name)
+        else:
+            log.error("[fw] add %s -> FAIL rc=%d netsh: %s",
+                      rule_name, rc, tail[:300])
+        actions.append((rule_name.replace("name=", ""), rc == 0, tail[:200]))
+
+    ok_count = sum(1 for _, ok, _ in actions if ok)
+    ok = ok_count == len(actions)
+    return {"ok": ok,
+            "detail": "已放行 %d/%d 条规则" % (ok_count, len(actions)),
+            "actions": actions}
+
+
+def _apply_fw_via_elevated_child(port: int, timeout: float = 25.0) -> dict:
+    """用**独立提权子进程**执行 netsh。
 
     ★ 为什么需要这个
-    ----------------
-    用户反馈「每次打开都要手动点一下放行端口」。
+    ================
+    主程序为了不弹 UAC / 不锁文件，已经改回普通权限（asInvoker）。
+    但防火墙规则必须管理员才能写。
 
-    根因：只有手动勾开关才加规则。没加的话每次启动监听
-    都会弹 Windows 安全警报，用户点「允许」只是加了一条**临时**
-    规则（或只对当前 profile 生效），下次换网络又弹。
+    做法：`ShellExecuteW(None, "runas", python/exe, "--fw-fix PORT", ...)`
+    启动一个极小的提权实例，它只做三件事：
+        1) 调 netsh 加规则
+        2) 把结果写进 %TEMP%\stxdesk-fw.log
+        3) 立刻退出
 
-    ★ 为什么"先删后加"
-    -----------------
-    `netsh ... add rule name=X` 在同名规则已存在时**不报错也不更新**。
-    如果用户改过端口，旧规则（老端口）还在，新端口没放行，
-    表现为"加了也没用"。
+    主进程不等待（或短暂等待后读日志），完全不影响正常使用。
+    这样既不需要整体提权，又能把规则加上。
 
-    先 `delete rule name=X` 再 `add`，保证规则内容是最新的。
-
-    ★ 没有管理员权限怎么办
-    ---------------------
-    返回 ok=False 但**不抛异常**。调用方静默处理，下次启动再试。
-    不能因为加不了规则就让程序起不来。
+    ★ 为什么用日志文件而不是管道
+    ---------------------------
+    `runas` 启动的进程是独立的，拿不到它的 stdout。
+    只能让它写文件，父进程读。
     """
     if not _is_win():
         return {"ok": True, "detail": "非 Windows"}
 
-    exe = exe_path()
-    names = [APP_NAME,
-             "%s-TCP-%d" % (APP_NAME, port),
-             "%s-UDP-%d" % (APP_NAME, port)]
+    log_path = os.path.join(tempfile.gettempdir(), "stxdesk-fw.log")
+    try:
+        if os.path.exists(log_path):
+            os.remove(log_path)
+    except Exception:
+        pass
 
-    # 先删旧的（幂等；不存在时 rc != 0，忽略）
-    for n in names:
-        _run(["netsh", "advfirewall", "firewall", "delete",
-              "rule", "name=%s" % n])
-
-    if not is_admin():
-        return {"ok": False, "detail": "需要管理员权限（下次启动重试）",
-                "need_admin": True}
-
-    actions = []
-
-    # 程序级规则（覆盖所有端口，最省事）
-    rc, _o = _run(["netsh", "advfirewall", "firewall", "add", "rule",
-                   "name=%s" % APP_NAME, "dir=in", "action=allow",
-                   "program=%s" % exe, "enable=yes", "profile=any"])
-    actions.append(("program", rc == 0))
-
-    # 端口规则（TCP + UDP，WebRTC 必须 UDP）
-    for proto in ("TCP", "UDP"):
-        name = "%s-%s-%d" % (APP_NAME, proto, port)
-        rc, _o = _run(["netsh", "advfirewall", "firewall", "add", "rule",
-                       "name=%s" % name, "dir=in", "action=allow",
-                       "protocol=%s" % proto, "localport=%d" % port,
-                       "enable=yes", "profile=any"])
-        actions.append((proto, rc == 0))
-
-    ok_count = sum(1 for _, ok in actions if ok)
-    ok = ok_count == len(actions)
-    if ok:
-        log.info("[fw] 防火墙规则已确保（程序 + TCP/UDP %d）", port)
+    exe = sys.executable
+    if getattr(sys, "frozen", False):
+        params = "--fw-fix %d" % port
     else:
-        log.warning("[fw] 部分规则失败：%s", actions)
-    return {"ok": ok,
-            "detail": "已放行 %d/%d 条规则" % (ok_count, len(actions)),
-            "actions": actions}
+        params = '"%s" --fw-fix %d' % (os.path.abspath(sys.argv[0]), port)
+
+    try:
+        import ctypes
+        rc = ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", exe, params, None, 0)   # 0 = SW_HIDE 隐藏窗口
+        if int(rc) <= 32:
+            # 32 = ERROR_FILE_NOT_FOUND；5 = 用户点了「否」
+            return {"ok": False, "need_admin": True,
+                    "detail": "提权被拒绝或失败（rc=%d）" % int(rc),
+                    "log": log_path}
+    except Exception as e:
+        return {"ok": False, "detail": "启动提权进程失败：%s" % e}
+
+    # 轮询等结果
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if os.path.exists(log_path):
+            try:
+                txt = open(log_path, encoding="utf-8",
+                           errors="replace").read()
+                if "DONE" in txt:
+                    ok = "RESULT: OK" in txt
+                    log.info("[fw] elevated child finished: %s",
+                             "OK" if ok else "FAIL")
+                    return {"ok": ok,
+                            "detail": "提权子进程已执行防火墙规则",
+                            "log": log_path, "output": txt[-500:]}
+            except Exception:
+                pass
+        time.sleep(0.4)
+
+    return {"ok": False,
+            "detail": "提权子进程超时（可能用户尚未点「是」）",
+            "log": log_path}
+
+
+def ensure_firewall(port: int) -> dict:
+    """确保防火墙规则存在（幂等，自动处理权限）。
+
+    流程
+    ====
+      1. 已是管理员 → 直接 netsh（_apply_fw_as_admin）
+      2. 不是管理员 → 启动独立提权子进程（_apply_fw_via_elevated_child）
+      3. 两种都失败 → 返回明确原因，由 UI 提示用户手动放行
+
+    ★ 为什么"先删后加"
+    -----------------
+    `netsh ... add rule name=X` 在同名规则已存在时**不报错也不更新**。
+    用户改过端口后，旧规则（老端口）还在，新端口没放行 ——
+    表现为"加了也没用"。
+    """
+    if not _is_win():
+        return {"ok": True, "detail": "非 Windows，跳过"}
+
+    if is_admin():
+        log.info("[fw] 已是管理员，直接应用规则（port=%d）", port)
+        return _apply_fw_as_admin(port)
+
+    log.info("[fw] 非管理员，启动提权子进程（port=%d）", port)
+    r = _apply_fw_via_elevated_child(port)
+    if not r.get("ok"):
+        log.warning("[fw] 提权子进程未成功：%s", r.get("detail"))
+        r["hint"] = (
+            "如果 UAC 弹窗被拒绝，请手动放行：\n"
+            "1) 打开「Windows Defender 防火墙」→「高级设置」→「入站规则」\n"
+            "2) 新建规则 → 端口 → TCP 和 UDP → 特定本地端口 %d → 允许连接\n"
+            "3) 名称填 stxdesk" % port)
+    return r
+
+
+# ------------------------------------------------------------------ 提权子进程入口
+def fw_fix_main(port: int) -> int:
+    """`--fw-fix PORT` 的入口：提权子进程只做这一件事然后退出。
+
+    结果写 %TEMP%\stxdesk-fw.log，父进程轮询读取。
+    """
+    log_path = os.path.join(tempfile.gettempdir(), "stxdesk-fw.log")
+    lines = []
+
+    def L(msg):
+        lines.append("%s  %s" % (time.strftime("%H:%M:%S"), msg))
+        try:
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        except Exception:
+            pass
+
+    L("fw_fix start, port=%d" % port)
+    L("is_admin=%s" % is_admin())
+    try:
+        r = _apply_fw_as_admin(port)
+        L("ok=%s detail=%s" % (r.get("ok"), r.get("detail")))
+        for name, ok, tail in r.get("actions", []):
+            L("  %-24s %s  %s" % (name, "OK" if ok else "FAIL", tail))
+        L("RESULT: %s" % ("OK" if r.get("ok") else "FAIL"))
+    except Exception as e:
+        import traceback
+        L("EXCEPTION: %s" % e)
+        L(traceback.format_exc())
+        L("RESULT: FAIL")
+    L("DONE")
+    return 0 if "RESULT: OK" in "\n".join(lines) else 1
 
 
 def fix_firewall(port: int) -> dict:

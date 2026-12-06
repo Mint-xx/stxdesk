@@ -99,7 +99,50 @@ class SignalingClient(private val scope: CoroutineScope) {
     fun connect(target: Target, clientName: String) {
         close()
 
-        val req = Request.Builder().url(target.wsUrl).build()
+        // ★★ 前置拦截：绝不用空 host 发请求
+        //
+        // 空 host 会让 `Request.Builder().url()` 抛
+        // `IllegalArgumentException: Invalid URL host: ""`。
+        // 那个异常发生在 OkHttp 内部，栈很浅，用户看到的就是
+        // 「点连接没反应 / 报一个看不懂的错」。
+        //
+        // 三道检查：
+        //   1) host 空白
+        //   2) host 里混进了协议前缀（用户从浏览器地址栏复制）
+        //   3) 端口越界
+        val hostNow = target.effectiveHost
+        if (hostNow.isBlank()) {
+            Log.w(TAG, "connect aborted: blank host")
+            com.stxdesk.remote.util.AppLog.e("CONNECT",
+                "aborted: host is blank")
+            emit(SignalEvent.Err("nohost",
+                "未配置服务器地址，请返回设置页填写，或扫码导入"))
+            return
+        }
+        if (target.effectivePort !in 1..65535) {
+            Log.w(TAG, "connect aborted: bad port ${target.effectivePort}")
+            emit(SignalEvent.Err("noport",
+                "端口不合法（${target.effectivePort}），请到设置页改成 1~65535"))
+            return
+        }
+        // 用户可能把 ws:// 或 https:// 一起粘进来
+        if (hostNow.contains("://")) {
+            Log.w(TAG, "connect aborted: host contains scheme")
+            emit(SignalEvent.Err("badhost",
+                "地址不要带 ws:// 或 https:// 前缀，只填域名或 IP"))
+            return
+        }
+
+        val req = try {
+            Request.Builder().url(target.wsUrl).build()
+        } catch (e: Exception) {
+            Log.e(TAG, "bad url: ${target.wsUrl}", e)
+            com.stxdesk.remote.util.AppLog.e("CONNECT",
+                "bad url ${target.wsUrl}: ${e.message}")
+            emit(SignalEvent.Err("badurl",
+                "地址格式不对：${e.message ?: target.wsUrl}"))
+            return
+        }
         ws = http.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 Log.i(TAG, "ws open -> ${target.wsUrl}")

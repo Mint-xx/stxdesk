@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "stxdesk"
-VERSION = "0.1.7"
+VERSION = "0.1.8"
 
 # ---------------------------------------------------------------- 路径
 #
@@ -206,93 +206,106 @@ DEFAULTS = {
 }
 
 
-def _machine_fingerprint() -> str:
-    """机器指纹：同一台机器永远返回同一个值。
 
-    ★ 为什么不用随机数
-    ------------------
-    早期 `_default_device_id()` 用 `secrets.token_hex` 随机生成。
-    一旦 `data/config.json` 丢失（重装、换目录、被安全软件删），
-    设备号就变了 —— 用户手机里存的号全部失效，必须重新配对。
 
-    用户反馈的「每次更新码都要变」就是这个原因。
+def get_machine_guid() -> str:
+    """读取 Windows 系统唯一标识 MachineGuid。
 
-    ★ 用什么做指纹
-    --------------
-    Windows: `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid`
-             （安装系统时生成，重装系统才变）
-    Linux/macOS: `/etc/machine-id` 或 `ioreg` 的 IOPlatformUUID
+    ★ 这是设备号的唯一可信来源
+    ==========================
+    `HKLM\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid`
+    在**安装系统时生成**，重装系统才变。同一台机器永远同一个值。
 
-    加用户名做盐：同一台机器不同用户有不同设备号（合理，
-    因为配置是 per-user 的）。加固定前缀避免泄露原始 GUID。
+    ★ 注意 WOW64 标志
+    -----------------
+    32 位 Python 跑在 64 位系统上时，默认会读
+    `SOFTWARE\\WOW6432Node\\Microsoft\\Cryptography`，那里**没有**
+    MachineGuid。必须带 `KEY_WOW64_64KEY` 强制读 64 位视图。
 
-    ★ 为什么是 9 位数字
-    -------------------
-    与旧版本格式一致（用户熟悉的 080555765 这种）。
-    用 SHA256 取前 8 字节转十进制，再取模 10^9。
+    @return MachineGuid 字符串；任何异常都返回空串
     """
-    raw = ""
     try:
-        if sys.platform == "win32":
-            import winreg
-            with winreg.OpenKey(
-                    winreg.HKEY_LOCAL_MACHINE,
-                    r"SOFTWARE\Microsoft\Cryptography",
-                    0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
-                raw = str(winreg.QueryValueEx(k, "MachineGuid")[0])
-        elif sys.platform == "darwin":
-            import subprocess
-            r = subprocess.run(
-                ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
-                capture_output=True, timeout=5)
-            m = re.search(rb'"IOPlatformUUID"\s*=\s*"([^"]+)"',
-                          r.stdout or b"")
-            if m:
-                raw = m.group(1).decode("ascii", "ignore")
-        else:
-            for p in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
-                try:
-                    with open(p) as f:
-                        raw = f.read().strip()
-                    if raw:
-                        break
-                except Exception:
-                    continue
+        import winreg
+        key = winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Cryptography",
+            0,
+            winreg.KEY_READ | winreg.KEY_WOW64_64KEY)
+        try:
+            guid, _ = winreg.QueryValueEx(key, "MachineGuid")
+        finally:
+            key.Close()
+        return str(guid or "").strip()
     except Exception as e:
-        print("[config] machine fingerprint failed:", e)
-
-    if not raw:
-        # 全都拿不到：退回用户名 + 主机名（弱一些但比随机好）
-        raw = "%s@%s" % (os.environ.get("USERNAME") or
-                         os.environ.get("USER") or "",
-                         socket.gethostname())
-
-    user = (os.environ.get("USERNAME") or os.environ.get("USER") or "u")
-    seed = ("stxdesk-v1|%s|%s" % (raw, user.lower())).encode("utf-8")
-    digest = hashlib.sha256(seed).digest()
-    # 取前 8 字节 → 十进制 → 取模 10^9（9 位）
-    n = int.from_bytes(digest[:8], "big") % 1_000_000_000
-    return "%09d" % n
+        print("[config] read MachineGuid failed:", e)
+        return ""
 
 
-def _default_device_id() -> str:
-    """生成设备号。优先用机器指纹（稳定），失败才随机。"""
-    try:
-        return _machine_fingerprint()
-    except Exception:
-        return "%09d" % (secrets.randbelow(10 ** 9))
+def _fallback_fingerprint() -> str:
+    """MachineGuid 读不到时的兜底指纹。
 
-
-def _default_pin() -> str:
-    """访问码：6 位数字，每次启动若 config 里没有则生成新的。
-
-    ★ 这个**故意**不派生 —— 访问码是安全凭据，应该能换。
-      但它存在 config.json 里，只要 config 不丢就不变。
+    优先级：主机名 + 用户名 > 随机 UUID（会提示用户）。
+    单机自用场景几乎不会走到这里；走到说明权限或注册表异常。
     """
-    return "%06d" % (secrets.randbelow(10 ** 6))
+    host = socket.gethostname() or "host"
+    user = (os.environ.get("USERNAME")
+            or os.environ.get("USER") or "user")
+    return "fallback|%s|%s" % (host.lower(), user.lower())
 
-def _default_pin() -> str:
-    return "".join(secrets.choice("0123456789") for _ in range(6))
+
+def get_stable_device_id() -> str:
+    """设备号：基于 MachineGuid 派生，永远稳定。
+
+    ★ 算法（按用户指定规格）
+    -----------------------
+        hash_val = int(sha256(machine_guid).hexdigest(), 16)
+        device_id = str(hash_val % 900000000 + 100000000)
+
+    结果落在 [100000000, 999999999]，固定 9 位十进制数字，
+    与旧版本格式一致（用户熟悉的 080555765 那种）。
+
+    ★ 为什么不再加用户名做盐
+    -----------------------
+    加了盐意味着同一台机器不同用户拿到不同设备号。
+    但 stxdesk 的 config.json 是按安装目录存的，不是 per-user，
+    所以加盐只会让「换个 Windows 用户登录」时设备号突变。
+    现在严格按 MachineGuid 单一来源派生。
+    """
+    guid = get_machine_guid()
+    if not guid:
+        guid = _fallback_fingerprint()
+    hash_val = int(hashlib.sha256(guid.encode("utf-8")).hexdigest(), 16)
+    return str(hash_val % 900000000 + 100000000)
+
+
+def get_stable_pin() -> str:
+    """访问码：基于 MachineGuid 派生，永远稳定。
+
+    ★ 为什么密码也要稳定
+    -------------------
+    用户明确要求「EXE 的设备号和密码都不能变」。
+    手机端存的配对信息包含 deviceId + pin，任一变化都会导致
+    「连不上，要重新输入」。
+
+    ★ 算法
+    ------
+    用不同的前缀做二次哈希，避免和 deviceId 的值重合：
+        seed = "pin|" + machine_guid
+        pin  = str(hash % 900000 + 100000)     → 6 位
+
+    结果落在 [100000, 999999]，固定 6 位数字。
+    """
+    guid = get_machine_guid()
+    if not guid:
+        guid = _fallback_fingerprint()
+    seed = ("pin|" + guid).encode("utf-8")
+    hash_val = int(hashlib.sha256(seed).hexdigest(), 16)
+    return str(hash_val % 900000 + 100000)
+
+
+# 兼容旧调用点（其余模块可能引用这两个名字）
+_default_device_id = get_stable_device_id
+_default_pin = get_stable_pin
 
 
 class Config:

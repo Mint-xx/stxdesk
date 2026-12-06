@@ -1585,12 +1585,47 @@ class RemoteVideoActivity : ComponentActivity() {
                             fontSize = 12.sp,
                         )
                         Spacer(Modifier.height(18.dp))
-                        Button(
-                            onClick = { connect() },
-                            shape = RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Pal.Accent),
-                        ) { Text("重试", fontSize = 13.sp) }
+                        // ★ 必须有退路
+                        //
+                        // 早期这里只有「重试」。如果错误是不可恢复的
+                        // （没配服务器、PIN 错、被锁），用户只能反复点
+                        // 重试或者杀进程 —— 体验极差。
+                        //
+                        // 现在并排两个按钮：
+                        //   返回  → finish()，回首页可以改设置/扫码
+                        //   重试  → 重新走连接流程
+                        Row(
+                            horizontalArrangement =
+                                Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Button(
+                                onClick = { finishSession() },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFF232A35)),
+                            ) {
+                                Text("返回", fontSize = 13.sp,
+                                    color = Pal.TextPrimary)
+                            }
+                            Button(
+                                onClick = { connect() },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Pal.Accent),
+                            ) { Text("重试", fontSize = 13.sp) }
+                        }
+
+                        // 如果是"没配服务器"，额外给一个直接去设置的入口
+                        if (errorText.contains("服务器地址") ||
+                            errorText.contains("未配置")) {
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                "点「返回」后可到设置页填写服务器地址，或扫码导入",
+                                color = Pal.TextSecondary,
+                                fontSize = 11.sp,
+                            )
+                        }
                     }
                 }
             }
