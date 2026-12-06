@@ -248,6 +248,66 @@ def run_headless(port: int | None = None, seconds: float = 0):
 
 
 # ------------------------------------------------------------------ 主入口
+# ==================================================================== 管理员
+def is_admin() -> bool:
+    """当前进程是否有管理员权限。"""
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def relaunch_as_admin(extra_args: list | None = None) -> bool:
+    """以管理员身份重新启动自己。
+
+    ★ 为什么用 ShellExecuteW 的 "runas" 而不是 subprocess
+    ----------------------------------------------------
+    subprocess 无法触发 UAC 提权。"runas" 动词由 shell 处理，
+    Windows 会弹 UAC 对话框。
+
+    返回 True 表示已成功拉起提权实例（调用方应立即退出），
+    False 表示用户拒绝了 UAC 或调用失败。
+    """
+    try:
+        exe = sys.executable
+        if getattr(sys, "frozen", False):
+            # 打包后 sys.executable 就是 exe 本身
+            params = " ".join(extra_args or sys.argv[1:])
+        else:
+            # 开发态：python.exe "app.py" ...
+            params = '"%s" %s' % (
+                os.path.abspath(sys.argv[0]),
+                " ".join(extra_args or sys.argv[1:]),
+            )
+        rc = ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", exe, params, None, 1)   # 1 = SW_SHOWNORMAL
+        # ShellExecuteW 返回值 > 32 表示成功
+        return int(rc) > 32
+    except Exception as e:
+        log.warning("relaunch as admin failed: %s", e)
+        return False
+
+
+def ensure_admin(extra_args: list | None = None) -> bool:
+    """确保以管理员运行。返回 True = 已是管理员/已成功提权。
+
+    调用方约定
+    ----------
+        if not ensure_admin():
+            return 1        # 用户拒绝 UAC，正常退出
+        # 提权成功时本函数会拉起新实例，调用方应立即 return 0
+    """
+    if is_admin():
+        return True
+
+    log.warning("not running as administrator, requesting elevation")
+    if relaunch_as_admin(extra_args):
+        log.info("elevated instance launched, exiting current process")
+        return False        # 当前进程要退出，由提权实例接手
+    log.error("user declined UAC elevation")
+    return False
+
+
 def run_gui(port: int | None = None, start_hidden: bool = False,
             silent: bool = False) -> int:
     from PyQt5.QtCore import Qt, QTimer
@@ -498,6 +558,47 @@ def _main_impl():
             except Exception:
                 pass
         return 0 if not (r.get("hard_fail") or []) else 1
+
+    # ---- 管理员权限检查
+    #
+    # 必须在 DPI / logging 之后、任何实质工作之前。
+    # 因为提权重启会让当前进程消失，太晚做会浪费一次初始化。
+    #
+    # 例外：--diagnose / --show-code / --inspect 这类只读命令不强制提权
+    #        （用户可能只是想看设备号，没必要弹 UAC）
+    # 注意：argparse 的 --help 会在 parse_args 里直接 sys.exit，
+    # 走不到这里，所以不需要列进 _readonly_cmds
+    _readonly_cmds = (args.diagnose, args.show_code, args.inspect)
+    if any(_readonly_cmds):
+        _boot_trace("readonly-mode", admin=is_admin())
+    elif not is_admin():
+        _boot_trace("elevating")
+        ok = ensure_admin()
+        if ok:
+            _boot_trace("elevate-noop")
+        else:
+            # ensure_admin 返回 False 有两种情况：
+            #   · 已拉起提权实例（当前应退出，返回 0）
+            #   · 用户拒绝 UAC（返回 1）
+            # 用 is_admin 再确认一次来区分
+            if is_admin():
+                pass
+            else:
+                import ctypes as _c
+                try:
+                    _c.windll.user32.MessageBoxW(
+                        0,
+                        "stxdesk 需要管理员权限才能工作。\n\n"
+                        "原因：\n"
+                        "  · 键鼠注入需要 SendInput（普通权限下会被 UIPI 拦截）\n"
+                        "  · 添加防火墙规则需要提权\n"
+                        "  · 黑屏防窥和键鼠锁需要提权\n\n"
+                        "请在 UAC 提示里点「是」，或右键 exe 选"
+                        "「以管理员身份运行」。",
+                        "stxdesk 需要管理员权限", 0x30)
+                except Exception:
+                    pass
+                return 1
 
     _boot_trace("dpi")
     set_dpi_aware()

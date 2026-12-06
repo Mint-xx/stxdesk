@@ -679,21 +679,15 @@ class MainWindow(QMainWindow):
         """从系统读真实状态初始化四个开关（不触发信号）。"""
         import diagnostics
 
-        # ---- 开机自启
+        # ---- 登录自启（优先读计划任务，回退读 Run 键）
         try:
             st = diagnostics.check_startup()
             on = bool(st.get("ok"))
-            cmd = ""
-            if on:
-                # 从实际命令判断是否带 --silent
-                import winreg
-                with winreg.OpenKey(
-                        winreg.HKEY_CURRENT_USER,
-                        diagnostics.REG_RUN) as k:
-                    cmd, _ = winreg.QueryValueEx(k, diagnostics.APP_NAME)
-            silent = "--silent" in (cmd or "")
+            silent = bool(st.get("silent"))
+            is_task = (st.get("method") == "task")
+            is_admin_start = bool(st.get("admin"))
         except Exception:
-            on, silent = False, False
+            on, silent, is_task, is_admin_start = False, True, False, False
 
         for w in (self.chk_autostart, self.chk_silent_boot):
             w.blockSignals(True)
@@ -703,9 +697,18 @@ class MainWindow(QMainWindow):
         for w in (self.chk_autostart, self.chk_silent_boot):
             w.blockSignals(False)
 
-        self.lbl_autostart_hint.setText(
-            "已加入启动项" + ("（静默，只在托盘显示）" if silent else "（会打开主界面）")
-            if on else "未加入启动项")
+        if on:
+            if is_task:
+                hint = ("已加入登录自启（%s，%s）"
+                        % ("管理员权限" if is_admin_start else "普通权限",
+                           "静默只留托盘" if silent else "会打开主界面"))
+            else:
+                # 旧版本留下的 Run 键
+                hint = ("已加入启动项（普通权限，%s）· 建议关闭后重开以启用管理员自启"
+                        % ("静默" if silent else "会打开主界面"))
+            self.lbl_autostart_hint.setText(hint)
+        else:
+            self.lbl_autostart_hint.setText("未加入登录自启")
 
         # ---- 防火墙
         try:
@@ -742,37 +745,46 @@ class MainWindow(QMainWindow):
             pass
 
     def _on_autostart(self, on: bool):
-        """开机自启开关。"""
+        """开机自启开关。
+
+        ★ 用计划任务而不是 Run 键
+        -------------------------
+        用户要求"自启动也是管理员"。Run 键里的程序是普通权限，
+        如果 exe manifest 声明 requireAdministrator，登录时会弹 UAC
+        —— 用户不在电脑前就卡住。
+
+        计划任务能声明 RunLevel=Highest，静默以管理员运行，不弹 UAC。
+        """
         import diagnostics
-        r = diagnostics.fix_startup(bool(on))
+        silent = self.chk_silent_boot.isChecked() if on else True
+        r = (diagnostics.create_startup_task(silent=silent) if on
+             else diagnostics.remove_startup_task())
         if not r.get("ok"):
             # 失败回滚
             self.chk_autostart.blockSignals(True)
             self.chk_autostart.setChecked(not on)
             self.chk_autostart.blockSignals(False)
-            self._toast("err", "设置开机自启失败：%s"
+            self._toast("err", "设置登录自启失败：%s"
                         % (r.get("detail") or "未知错误"))
             return
 
         self.chk_silent_boot.setEnabled(bool(on))
 
         if on:
-            # 写注册表时带上当前的静默选择
-            silent = self.chk_silent_boot.isChecked()
-            diagnostics.fix_startup_command(silent)
-            cmd_tail = "（静默，只在托盘显示）" if silent else "（会打开主界面）"
-            self.lbl_autostart_hint.setText("已加入启动项" + cmd_tail)
-            self._toast("ok", "开机自启已开启")
+            cmd_tail = ("（管理员权限，静默只留托盘）" if silent
+                        else "（管理员权限，会打开主界面）")
+            self.lbl_autostart_hint.setText("已加入登录自启" + cmd_tail)
+            self._toast("ok", "登录自启已开启（管理员）")
         else:
-            self.lbl_autostart_hint.setText("未加入启动项")
-            self._toast("ok", "开机自启已关闭")
+            self.lbl_autostart_hint.setText("未加入登录自启")
+            self._toast("ok", "登录自启已关闭")
 
     def _on_silent_boot(self, on: bool):
-        """静默启动开关：只改注册表里的启动命令行。"""
+        """静默启动开关：重建计划任务，改启动命令行。"""
         if not self.chk_autostart.isChecked():
             return
         import diagnostics
-        r = diagnostics.fix_startup_command(bool(on))
+        r = diagnostics.set_startup_silent(bool(on))
         if not r.get("ok"):
             self.chk_silent_boot.blockSignals(True)
             self.chk_silent_boot.setChecked(not on)
@@ -780,7 +792,9 @@ class MainWindow(QMainWindow):
             self._toast("err", "修改启动方式失败：%s" % r.get("detail"))
             return
         self.lbl_autostart_hint.setText(
-            "已加入启动项" + ("（静默，只在托盘显示）" if on else "（会打开主界面）"))
+            "已加入登录自启"
+            + ("（管理员权限，静默只留托盘）" if on
+               else "（管理员权限，会打开主界面）"))
         self._toast("ok", "启动方式：%s" % ("静默后台" if on else "打开主界面"))
 
     def _on_firewall(self, on: bool):

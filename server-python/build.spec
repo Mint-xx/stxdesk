@@ -221,6 +221,7 @@ exe = EXE(
     strip=False,
     upx=False,
     console=False,
+    uac_admin=True,   # 打包成需要管理员的 exe（manifest 里 requestedExecutionLevel=requireAdministrator）
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

@@ -460,6 +460,23 @@ def check_startup() -> dict:
     """
     if not _is_win():
         return {"ok": True, "detail": "非 Windows，跳过"}
+
+    # ---- 优先查计划任务（管理员自启的正确做法）
+    d = task_detail()
+    if d.get("exists"):
+        silent = bool(d.get("silent"))
+        highest = bool(d.get("highest"))
+        return {
+            "ok": True,
+            "detail": "已随登录启动（%s%s）"
+                      % ("管理员权限" if highest else "普通权限",
+                         "，静默只留托盘" if silent else "，会打开主界面"),
+            "silent": silent,
+            "admin": highest,
+            "method": "task",
+        }
+
+    # ---- 回退查 Run 键（旧版本可能还留着）
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_RUN) as k:
@@ -501,6 +518,107 @@ def check_startup() -> dict:
         "silent": silent,
         "command": val,
     }
+
+
+# ================================================================== 计划任务自启
+#
+# 为什么自启不用 Run 键而用计划任务
+# =================================
+# 用户要求「自启动也是管理员」。
+# `HKCU\\...\\Run` 里的程序以普通权限启动；如果 exe manifest 声明
+# `requireAdministrator`，Windows 会在登录时弹 UAC —— 用户不在电脑前
+# 就卡住，拒绝就直接不启动。
+#
+# 计划任务能声明 `RunLevel=Highest`，**静默以管理员跑，不弹 UAC**。
+# 这是 Windows 上"开机以管理员自启"的唯一可靠做法。
+
+TASK_NAME = "stxdesk-host"
+
+
+def _schtasks(*args, timeout: float = 25.0) -> tuple:
+    """调 schtasks。返回 (rc, 输出)。"""
+    return _run(["schtasks"] + list(args), timeout=timeout)
+
+
+def task_exists() -> bool:
+    rc, out = _schtasks("/Query", "/TN", TASK_NAME)
+    return rc == 0
+
+
+def task_detail() -> dict:
+    """读计划任务详情（是否 Highest、命令行是什么）。"""
+    if not task_exists():
+        return {"exists": False}
+    rc, out = _schtasks("/Query", "/TN", TASK_NAME, "/XML")
+    if rc != 0:
+        return {"exists": True, "xml": ""}
+    xml = out
+    return {
+        "exists": True,
+        "highest": "HighestAvailable" in xml,
+        "silent": "--silent" in xml,
+        "xml": xml,
+    }
+
+
+def create_startup_task(silent: bool = True, exe: str = "") -> dict:
+    """创建「登录时以最高权限启动」的计划任务。
+
+    @param silent 启动时是否静默（只留托盘图标）
+    """
+    if not _is_win():
+        return {"ok": False, "detail": "非 Windows"}
+    if not is_admin():
+        return {"ok": False, "detail": "创建计划任务需要管理员权限"}
+
+    exe = exe or exe_path()
+    args = "--tray --silent" if silent else "--tray"
+
+    # 先删旧的（改配置时 schtasks /Create 对同名任务会报错）
+    _schtasks("/Delete", "/TN", TASK_NAME, "/F")
+
+    # ★ /RL HIGHEST = 最高权限运行（相当于"以管理员身份"）
+    #   /SC ONLOGON = 用户登录时触发（不能用 ONSTART：
+    #   开机时桌面还没起来，GUI 程序起不来）
+    #   /F = 已存在就覆盖
+    rc, out = _schtasks(
+        "/Create",
+        "/TN", TASK_NAME,
+        "/TR", '"%s" %s' % (exe, args),
+        "/SC", "ONLOGON",
+        "/RL", "HIGHEST",
+        "/F",
+    )
+    if rc != 0:
+        return {"ok": False,
+                "detail": "schtasks 失败：%s" % out[-300:]}
+
+    log.info("[SECURITY] 计划任务自启已创建（最高权限、静默=%s）", silent)
+    return {"ok": True,
+            "detail": "已创建登录自启（管理员权限，%s）"
+                      % ("静默，只在托盘" if silent else "会打开主界面")}
+
+
+def remove_startup_task() -> dict:
+    """删除计划任务。"""
+    if not _is_win():
+        return {"ok": True, "detail": "非 Windows"}
+    if not is_admin():
+        return {"ok": False, "detail": "删除计划任务需要管理员权限"}
+    rc, out = _schtasks("/Delete", "/TN", TASK_NAME, "/F")
+    if rc != 0:
+        return {"ok": False, "detail": "schtasks 失败：%s" % out[-200:]}
+    log.info("[SECURITY] 计划任务自启已删除")
+    return {"ok": True, "detail": "已取消登录自启"}
+
+
+def set_startup_silent(silent: bool) -> dict:
+    """只改静默标志（重建计划任务）。"""
+    d = task_detail()
+    if not d.get("exists"):
+        return {"ok": False, "detail": "登录自启未开启，无法修改启动方式"}
+    return create_startup_task(silent=silent)
+
 
 
 def fix_startup(enable: bool = True, silent: bool = True) -> dict:

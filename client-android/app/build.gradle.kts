@@ -8,6 +8,19 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+    // ★ 序列化编译器插件 —— 之前漏了这个！
+    //
+    // 症状：release 构建里点连接崩溃，日志是
+    //   Serializer for class 'b' is not found.
+    //   Please ensure that class is marked as '@Serializable'
+    //   and that the serialization compiler plugin is applied.
+    //
+    // 根因：只有 kotlinx-serialization-json **运行时依赖**，
+    // 没应用**编译器插件**。@Serializable 注解被完全忽略，
+    // 编译器不会生成 serializer() 方法。
+    // 运行时靠反射找 serializer，R8 把 DeviceRecord 混淆成 'b'
+    // 之后自然找不到。
+    id("org.jetbrains.kotlin.plugin.serialization")
 }
 
 import java.util.Properties
@@ -20,8 +33,8 @@ android {
         applicationId = "com.stxdesk.remote"
         minSdk = 24                 // WebRTC + Compose 的下限，覆盖到 Android 7
         targetSdk = 34
-        versionCode = 103
-        versionName = "0.1.3"
+        versionCode = 104
+        versionName = "0.1.4"
 
         // 默认信令地址，可在首页"高级设置"里覆盖（存 DataStore）
         buildConfigField("String", "DEFAULT_SIGNAL_HOST", "\"\"")  // 空：必须由用户在设置页填写
