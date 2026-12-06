@@ -45,6 +45,33 @@ APP_NAME = "stxdesk"
 APP_DESC = "P2P 远程控制 · 手机控制电脑"
 APP_VER = "0.1.6"
 APP_EXE = "stxdesk-host.exe"
+
+
+def log(msg: str):
+    """安装器内部日志。
+
+    ★ 为什么需要它
+    --------------
+    安装器是 `console=False` 的 windowed exe，`sys.stdout` 是 None，
+    所以 `print()` 会被静默丢弃。但排查问题必须留痕。
+
+    ★ 写到哪里
+    ----------
+    `%TEMP%\\stxdesk-setup.log`，与 `_silent_install` 的日志同一个文件。
+    这样交互模式和静默模式的记录能连起来看。
+
+    ★ 为什么永不抛异常
+    ------------------
+    日志系统自己挂了不能影响安装流程。所有异常都吞掉。
+    """
+    try:
+        import time as _t
+        p = os.path.join(tempfile.gettempdir(), "stxdesk-setup.log")
+        line = "%s  %s\n" % (_t.strftime("%H:%M:%S"), msg)
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        pass
 PUBLISHER = "Mint-xx"
 REG_UNINST = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\stxdesk"
 REG_RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
