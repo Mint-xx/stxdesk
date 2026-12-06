@@ -1261,6 +1261,70 @@ class MainWindow(QMainWindow):
 
     def _on_state(self, state: str, detail: str):
         self._on_tick()
+        # ★ 被控时显示悬浮提示条（对标 RustDesk / ToDesk）
+        #
+        # 用户被控时本机界面上完全看不出"有人正在看屏幕、操作鼠标"，
+        # 这是安全隐患。提示条常驻在主屏右上角，带「断开」按钮，
+        # 让被控方随时能主动踢掉控制端。
+        try:
+            self._sync_control_banner(state, detail)
+        except Exception as e:
+            log.debug("banner sync failed: %s", e)
+
+    def _sync_control_banner(self, state: str, detail: str = ""):
+        """按会话状态显示/隐藏提示条。"""
+        from control_banner import BannerController
+        if not hasattr(self, "_banner"):
+            self._banner = BannerController(
+                on_disconnect=self._banner_disconnect)
+
+        s = (state or "").lower()
+        if "connected" in s:
+            # 尝试从 RUNTIME 里拿控制端名字
+            name = ""
+            try:
+                from config import RUNTIME
+                name = str(RUNTIME.get("controller_name") or "")
+            except Exception:
+                pass
+            self._banner.on_connected(name or "外部设备")
+        elif any(k in s for k in ("closed", "disconnected", "failed",
+                                  "idle", "none")):
+            self._banner.on_disconnected()
+
+    def _banner_disconnect(self):
+        """用户从提示条点了「断开」→ 关掉当前会话。
+
+        ★ 为什么要通过 RUNTIME 回调
+        ---------------------------
+        `SessionManager` 是 asyncio 世界里的实例，UI 线程拿不到它。
+        正确做法是启动时把「断开」函数注册进 RUNTIME，
+        UI 线程调用时用 `loop.call_soon_threadsafe` 投递到 asyncio 线程。
+        """
+        log.warning("[SECURITY] 被控方主动断开当前会话")
+        fn = None
+        try:
+            from config import RUNTIME
+            fn = RUNTIME.get("hangup")
+        except Exception:
+            pass
+
+        if fn is not None:
+            try:
+                fn()
+                log.info("hangup dispatched via RUNTIME")
+            except Exception as e:
+                log.warning("hangup failed: %s", e)
+        else:
+            log.warning("no hangup handler registered; "
+                        "session will close when controller disconnects")
+
+        try:
+            if hasattr(self, "_banner"):
+                self._banner.on_disconnected()
+        except Exception:
+            pass
+        self._toast("warn", "已断开远程控制")
 
     def _on_stats(self, d: dict):
         self._last_stats = d

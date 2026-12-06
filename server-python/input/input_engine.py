@@ -32,6 +32,7 @@ INPUT_MOUSE = 0
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_SCANCODE = 0x0008
 KEYEVENTF_UNICODE = 0x0004
+KEYEVENTF_EXTENDEDKEY = 0x0001
 
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
@@ -65,9 +66,56 @@ VK = {
     "ctrl": 0x11, "alt": 0x12, "shift": 0x10,
     "volumeup": 0xAF, "volumedown": 0xAE, "volumemute": 0xAD,
     "playpause": 0xB3, "nexttrack": 0xB0, "prevtrack": 0xB1,
+    # ---- 符号键（对标 RustDesk：物理键盘必须有完整符号映射，
+    #      否则在远端打不出括号、斜杠等）
+    "semicolon": 0xBA, "equals": 0xBB, "comma": 0xBC,
+    "minus": 0xBD, "period": 0xBE, "slash": 0xBF,
+    "backtick": 0xC0, "grave": 0xC0,
+    "leftbracket": 0xDB, "backslash": 0xDC,
+    "rightbracket": 0xDD, "quote": 0xDE,
+    # ---- 右侧修饰键（区分左右，某些游戏/软件需要）
+    "ctrlleft": 0xA2, "ctrlright": 0xA3,
+    "shiftleft": 0xA0, "shiftright": 0xA1,
+    "altleft": 0xA4, "altright": 0xA5,
+    # ---- 多媒体键（对标 CrossDesk / PPDesk 的多媒体支持）
+    "stop": 0xB2, "mediaselect": 0xB5,
+    "launchmail": 0xB4, "launchapp1": 0xB6, "launchapp2": 0xB7,
+    "browserback": 0xA6, "browserforward": 0xA7,
+    "browserrefresh": 0xA8, "browserstop": 0xA9,
+    "browserhome": 0xAC, "browsersearch": 0xAA,
+    "browserfavorites": 0xAB,
+    # ---- 输入法 / 系统键
+    "ime": 0xE5, "ime_on": 0x16, "ime_off": 0x1A,
+    "sleep": 0x5F, "pause": 0x13,
+    "numlock": 0x90, "scrolllock": 0x91,
+    "clear": 0x0C, "help": 0x2F, "select": 0x29, "execute": 0x2B,
+    "numpad0": 0x60, "numpad1": 0x61, "numpad2": 0x62,
+    "numpad3": 0x63, "numpad4": 0x64, "numpad5": 0x65,
+    "numpad6": 0x66, "numpad7": 0x67, "numpad8": 0x68,
+    "numpad9": 0x69,
+    "numpadmultiply": 0x6A, "numpadadd": 0x6B,
+    "numpadsubtract": 0x6D, "numpaddecimal": 0x6E,
+    "numpaddivide": 0x6F,
 }
 for _i in range(1, 25):
     VK["f%d" % _i] = 0x6F + _i
+
+# 需要扩展键标志（KEYEVENTF_EXTENDEDKEY）的键
+# 这些键在扫描码模式下必须带扩展标志，否则会被识别成小键盘等价键
+VK_EXTENDED = {
+    0xAF, 0xAE, 0xAD,          # 音量
+    0xB0, 0xB1, 0xB2, 0xB3,    # 播放控制
+    0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC,  # 浏览器
+    0xB4, 0xB5, 0xB6, 0xB7,    # 邮件/应用启动
+    0x5B, 0x5C, 0x5D,          # Win 键 / 菜单键
+    0x2C,                      # PrintScreen
+    0x90,                      # NumLock
+    0x6F,                      # 小键盘除号
+    0xA3, 0xA5,                # 右 Ctrl / 右 Alt
+    0x26, 0x28, 0x25, 0x27,    # 方向键（部分键盘布局需要）
+    0x24, 0x23, 0x21, 0x22,    # Home/End/PageUp/PageDown
+    0x2D, 0x2E,                # Insert/Delete
+}
 
 
 # ---------------------------------------------------------------- 结构体
@@ -94,14 +142,30 @@ class INPUT(ctypes.Structure):
 
 
 def _mk_key(vk, up=False, scancode=False):
+    """构造一个键盘 INPUT 结构。
+
+    ★ 扩展键必须带 KEYEVENTF_EXTENDEDKEY
+    ====================================
+    音量键、媒体键、Win 键、方向键等「扩展键」在扫描码模式下
+    如果不带这个标志，Windows 会把它们识别成**小键盘的等价键**：
+
+      音量+  → 被当成 →（小键盘）
+      Win    → 被当成 小键盘 0
+      Home   → 被当成 小键盘 7
+
+    这是对标 RustDesk / CrossDesk 时发现的真实差异：它们的
+    keyboard 模块对扩展键做了区分，我们之前没有。
+    """
     inp = INPUT()
     inp.type = INPUT_KEYBOARD
+    ext = KEYEVENTF_EXTENDEDKEY if int(vk) in VK_EXTENDED else 0
     if scancode:
         inp.u.ki.wScan = u.MapVirtualKeyW(vk, 0)
-        inp.u.ki.dwFlags = KEYEVENTF_SCANCODE | (KEYEVENTF_KEYUP if up else 0)
+        inp.u.ki.dwFlags = (KEYEVENTF_SCANCODE | ext
+                            | (KEYEVENTF_KEYUP if up else 0))
     else:
         inp.u.ki.wVk = vk
-        inp.u.ki.dwFlags = KEYEVENTF_KEYUP if up else 0
+        inp.u.ki.dwFlags = ext | (KEYEVENTF_KEYUP if up else 0)
     return inp
 
 

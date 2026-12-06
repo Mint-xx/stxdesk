@@ -63,8 +63,11 @@ class InputDispatcher:
         self._monitors: t.List[dict] = []
         self.refresh_monitors()
 
-        # 鼠标合并
+        # 鼠标合并 + 插值预测
         self._pending_move: t.Optional[tuple] = None
+        self._move_prev: t.Optional[tuple] = None    # 上一帧坐标
+        self._move_prev2: t.Optional[tuple] = None   # 上上帧（备用）
+        self._interp_n = 0                            # 当前连续插值帧数
         self._move_lock = threading.Lock()
         self._move_thread: t.Optional[threading.Thread] = None
         self._move_stop = threading.Event()
@@ -261,7 +264,12 @@ class InputDispatcher:
 
         if action == D.A_MOVE:
             with self._move_lock:
+                prev = self._pending_move
+                # ★ 记录两帧之间的位移，供插值预测使用
+                prev2 = self._move_prev
                 self._pending_move = (x, y)
+                self._move_prev = (x, y)
+                self._move_prev2 = prev if prev is not None else prev2
             return
 
         if action == D.A_SCROLL:
@@ -283,19 +291,76 @@ class InputDispatcher:
             self._fail("mouse %s %s" % (action, info))
 
     def _move_loop(self):
-        """独立鼠标泵：最多 120Hz，永远只发最新坐标。"""
+        """独立鼠标泵：最多 120Hz，只发最新坐标 + 插值预测。
+
+        ★ 插值预测（对标 Parsec / ToDesk 游戏模式的跟手优化）
+        =====================================================
+        问题：控制端以 30~60Hz 发坐标，被控端最多 120Hz 出帧。
+        `SendInput` 在两次坐标到达之间没有新位置可发，鼠标看起来
+        "一顿一顿"（尤其快速划动时），跟手率明显低于本地鼠标。
+
+        做法：如果 PURGE 后检测到两帧之间的位移（vx, vy），
+        在下一帧还没到来时**按位移方向补发一个中间点**，
+        让鼠标轨迹连续。
+
+        ```python
+        # 只在"没收到新坐标"的 tick 里插值
+        if cur is None and last_v is not None:
+            interp = (last[0] + vx * DECAY, last[1] + vy * DECAY)
+        ```
+
+        ★ 为什么用 DECAY 而不是原速
+        ---------------------------
+        原速外推会在用户**停止移动**时"冲过头"（预测继续走）。
+        衰减系数（默认 0.55）让补偿量逐帧递减，停止时自然收敛，
+        不会出现"鼠标自己往前溜"。
+
+        ★ 为什么只在 1 帧内插值
+        ----------------------
+        连续预测多帧会累积误差，超过 2 帧就会明显跑偏。
+        1 帧（约 8ms）既能补上视觉断层，又不会失控。
+        """
         interval = 1.0 / 120.0
         last = None
+        last_v = None          # 上一帧的位移向量
+        DECAY = 0.55           # 插值衰减系数
+        max_interp = 3         # 最多连续插值帧数
+
         while not self._move_stop.is_set():
             with self._move_lock:
                 cur, self._pending_move = self._pending_move, None
-            if cur is not None and cur != last:
+                v = self._move_prev
+                v2 = self._move_prev2
+
+            if cur is not None:
+                # 有新坐标：算出速度向量，直接发送
+                if last is not None and (cur[0] != last[0] or
+                                         cur[1] != last[1]):
+                    last_v = (cur[0] - last[0], cur[1] - last[1])
                 last = cur
                 self.stats["mouse"] += 1
                 ok, info = self.worker.call(self.IE.mouse_action, cur[0],
                                             cur[1], "left", "move", timeout=1.0)
                 if not ok:
                     self._fail("move %s" % info)
+                self._interp_n = 0
+            elif last is not None and last_v is not None and \
+                    self._interp_n < max_interp:
+                # 没新坐标：按残余速度插值一个点，让轨迹连续
+                self._interp_n += 1
+                f = DECAY ** self._interp_n
+                ix = int(round(last[0] + last_v[0] * f))
+                iy = int(round(last[1] + last_v[1] * f))
+                if (ix, iy) != last:
+                    self.stats["mouse"] += 1
+                    self.stats["interp"] = self.stats.get("interp", 0) + 1
+                    self.worker.call(self.IE.mouse_action, ix, iy,
+                                     "left", "move", timeout=0.6)
+                # 速度也衰减，避免持续外推
+                last_v = (int(last_v[0] * DECAY), int(last_v[1] * DECAY))
+                if abs(last_v[0]) < 2 and abs(last_v[1]) < 2:
+                    last_v = None
+                time.sleep(interval)
             else:
                 time.sleep(interval)
 

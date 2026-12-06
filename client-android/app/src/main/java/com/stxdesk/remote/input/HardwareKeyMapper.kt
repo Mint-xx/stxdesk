@@ -74,15 +74,62 @@ class HardwareKeyMapper(
         put(KeyEvent.KEYCODE_EQUALS, "=")
         put(KeyEvent.KEYCODE_GRAVE, "`")
 
-        // ---- 修饰键
-        put(KeyEvent.KEYCODE_CTRL_LEFT, "ctrl")
-        put(KeyEvent.KEYCODE_CTRL_RIGHT, "ctrl")
-        put(KeyEvent.KEYCODE_ALT_LEFT, "alt")
-        put(KeyEvent.KEYCODE_ALT_RIGHT, "alt")
-        put(KeyEvent.KEYCODE_SHIFT_LEFT, "shift")
-        put(KeyEvent.KEYCODE_SHIFT_RIGHT, "shift")
-        put(KeyEvent.KEYCODE_META_LEFT, "win")
-        put(KeyEvent.KEYCODE_META_RIGHT, "win")
+        // ---- 修饰键（区分左右）
+        //
+        // 对标 RustDesk：它们的 keyboard 模块区分左右修饰键，
+        // 因为部分游戏和专业软件（CAD、DAW）对左右键有不同语义。
+        // 早期我们统一映射成左键，组合键行为会和物理键盘不一致。
+        put(KeyEvent.KEYCODE_CTRL_LEFT, "ctrlleft")
+        put(KeyEvent.KEYCODE_CTRL_RIGHT, "ctrlright")
+        put(KeyEvent.KEYCODE_ALT_LEFT, "altleft")
+        put(KeyEvent.KEYCODE_ALT_RIGHT, "altright")
+        put(KeyEvent.KEYCODE_SHIFT_LEFT, "shiftleft")
+        put(KeyEvent.KEYCODE_SHIFT_RIGHT, "shiftright")
+        put(KeyEvent.KEYCODE_META_LEFT, "winleft")
+        put(KeyEvent.KEYCODE_META_RIGHT, "winright")
+
+        // ---- 多媒体键（对标 CrossDesk / PPDesk 的多媒体支持）
+        put(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, "playpause")
+        put(KeyEvent.KEYCODE_MEDIA_STOP, "stop")
+        put(KeyEvent.KEYCODE_MEDIA_NEXT, "nexttrack")
+        put(KeyEvent.KEYCODE_MEDIA_PREVIOUS, "prevtrack")
+        put(KeyEvent.KEYCODE_VOLUME_UP, "volumeup")
+        put(KeyEvent.KEYCODE_VOLUME_DOWN, "volumedown")
+        put(KeyEvent.KEYCODE_VOLUME_MUTE, "volumemute")
+        put(KeyEvent.KEYCODE_MUTE, "volumemute")
+
+        // ---- 浏览器键
+        put(KeyEvent.KEYCODE_BACK, "browserback")
+        put(KeyEvent.KEYCODE_FORWARD, "browserforward")
+        put(KeyEvent.KEYCODE_REFRESH, "browserrefresh")
+        put(KeyEvent.KEYCODE_BOOKMARK, "browserfavorites")
+        put(KeyEvent.KEYCODE_SEARCH, "browsersearch")
+        put(KeyEvent.KEYCODE_HOME, "browserhome")
+
+        // ---- 系统键
+        put(KeyEvent.KEYCODE_SLEEP, "sleep")
+        put(KeyEvent.KEYCODE_NUM_LOCK, "numlock")
+        put(KeyEvent.KEYCODE_SCROLL_LOCK, "scrolllock")
+        put(KeyEvent.KEYCODE_HELP, "help")
+        put(KeyEvent.KEYCODE_MENU, "apps")
+
+        // ---- 小键盘
+        put(KeyEvent.KEYCODE_NUMPAD_0, "numpad0")
+        put(KeyEvent.KEYCODE_NUMPAD_1, "numpad1")
+        put(KeyEvent.KEYCODE_NUMPAD_2, "numpad2")
+        put(KeyEvent.KEYCODE_NUMPAD_3, "numpad3")
+        put(KeyEvent.KEYCODE_NUMPAD_4, "numpad4")
+        put(KeyEvent.KEYCODE_NUMPAD_5, "numpad5")
+        put(KeyEvent.KEYCODE_NUMPAD_6, "numpad6")
+        put(KeyEvent.KEYCODE_NUMPAD_7, "numpad7")
+        put(KeyEvent.KEYCODE_NUMPAD_8, "numpad8")
+        put(KeyEvent.KEYCODE_NUMPAD_9, "numpad9")
+        put(KeyEvent.KEYCODE_NUMPAD_MULTIPLY, "numpadmultiply")
+        put(KeyEvent.KEYCODE_NUMPAD_ADD, "numpadadd")
+        put(KeyEvent.KEYCODE_NUMPAD_SUBTRACT, "numpadsubtract")
+        put(KeyEvent.KEYCODE_NUMPAD_DOT, "numpaddecimal")
+        put(KeyEvent.KEYCODE_NUMPAD_DIVIDE, "numpaddivide")
+        put(KeyEvent.KEYCODE_NUMPAD_ENTER, "enter")
     }
 
     // 当前按下的修饰键（用于组合键）
@@ -96,9 +143,16 @@ class HardwareKeyMapper(
         // ---- 修饰键：只更新状态，不发事件
         if (event.keyCode in MODIFIERS) {
             val name = map[event.keyCode] ?: return false
-            if (event.action == KeyEvent.ACTION_DOWN) held.add(name)
-            else held.remove(name)
-            onLog("modifier $name ${if (event.action == KeyEvent.ACTION_DOWN) "down" else "up"}")
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                held.add(name)
+                // 左右修饰键单独发一次 down，让远端能区分
+                m.sendKey(name, down = true)
+            } else {
+                held.remove(name)
+                m.sendKey(name, down = false)
+            }
+            onLog("modifier $name " +
+                (if (event.action == KeyEvent.ACTION_DOWN) "down" else "up"))
             return true
         }
 

@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "stxdesk"
-VERSION = "0.1.8"
+VERSION = "0.1.9"
 
 # ---------------------------------------------------------------- 路径
 #

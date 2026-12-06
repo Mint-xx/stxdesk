@@ -867,6 +867,22 @@ class WebRtcManager(
 
     fun sendKey(key: String): Boolean = sendInput(Dc.key(key))
 
+    /**
+     * 发送带按下/抬起状态的按键。
+     *
+     * ★ 为什么需要这个重载
+     * ====================
+     * 修饰键（Ctrl/Shift/Alt/Win）必须显式发 down 和 up，远端才能在
+     * 按键期间维持修饰状态。早期只在组合键到来时整体发 `combo`，
+     * 导致：
+     *   · 用户按住 Ctrl 再滚动滚轮 → 远端不知道 Ctrl 是按下的
+     *   · 按住 Shift 点选多个文件 → 变成普通点选
+     *
+     * 对标 RustDesk：它的 keyboard 模块对修饰键是独立的 down/up 事件。
+     */
+    fun sendKey(key: String, down: Boolean): Boolean =
+        sendInput(Dc.key(key, if (down) Dc.A_DOWN else Dc.A_UP))
+
     fun sendCombo(vararg keys: String): Boolean =
         sendInput(Dc.combo(keys.toList()))
 

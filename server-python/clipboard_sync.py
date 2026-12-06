@@ -25,6 +25,17 @@ import typing as t
 log = logging.getLogger("clipboard")
 
 MAX_TEXT = 512 * 1024        # 512KB
+# ★ 图片同步上限（对标 CrossDesk 的图片剪贴板）
+#
+# 为什么必须设上限：一张 4K 截图 PNG 约 8~15 MB，Base64 后膨胀 33%
+# 就是 20 MB。塞进 DataChannel 会：
+#   · 占满 SCTP 缓冲区，键鼠事件被阻塞（表现为鼠标卡死）
+#   · 分片重传耗时几秒，用户以为程序卡了
+#   · 部分 ROM 的剪贴板本身对 >2MB 的数据截断
+#
+# 2 MB 能覆盖：普通截图（1080p PNG 约 1~2 MB）、小图标、二维码。
+# 超过就跳过并记日志，不发。
+MAX_IMAGE = 2 * 1024 * 1024
 POLL_INTERVAL = 0.4
 ECHO_WINDOW = 2.0
 
@@ -100,6 +111,135 @@ class ClipboardBridge:
                 self._stats["errors"] += 1
             log.warning("clipboard write failed: %s", e)
         return False
+
+    # ------------------------------------------------------------ 图片（对标 CrossDesk）
+    def read_image_png(self) -> bytes:
+        """读取剪贴板里的图片，转成 PNG 字节。
+
+        ★ 为什么用 ctypes 而不是 PIL.ImageGrab
+        --------------------------------------
+        `ImageGrab.grabclipboard()` 在无窗口会话会抛，
+        且依赖 PIL 的 Windows 后端。ctypes 直接读 CF_DIB 更可控。
+
+        ★ 为什么转 PNG 而不是直接传 DIB
+        -------------------------------
+        DIB 是原始像素（1080p 约 8 MB），PNG 压缩后 1~2 MB。
+        DataChannel 带宽宝贵，必须压缩。
+
+        失败返回 b""。
+        """
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+            import io as _io
+
+            u32 = ctypes.windll.user32
+            k32 = ctypes.windll.kernel32
+
+            CF_DIB = 8
+            if not u32.IsClipboardFormatAvailable(CF_DIB):
+                return b""
+            if not u32.OpenClipboard(None):
+                return b""
+            try:
+                h = u32.GetClipboardData(CF_DIB)
+                if not h:
+                    return b""
+                ptr = k32.GlobalLock(h)
+                if not ptr:
+                    return b""
+                try:
+                    # BITMAPINFOHEADER 前 4 字节是 biSize
+                    bi_size = ctypes.cast(
+                        ptr, ctypes.POINTER(ctypes.c_uint32))[0]
+                    # 估算总长度：header + 像素
+                    hdr = ctypes.string_at(ptr, max(40, int(bi_size)))
+                    bmih = wt.BITMAPINFOHEADER.from_buffer_copy(hdr[:40])
+                    w = abs(bmih.biWidth)
+                    hh = abs(bmih.biHeight)
+                    bpp = max(1, bmih.biBitCount // 8)
+                    stride = ((w * bmih.biBitCount + 31) // 32) * 4
+                    total = int(bi_size) + stride * hh
+                    raw = ctypes.string_at(ptr, total)
+                finally:
+                    k32.GlobalUnlock(h)
+            finally:
+                u32.CloseClipboard()
+
+            # 用 PIL 把 DIB 转 PNG（PIL 已在打包依赖里）
+            from PIL import Image
+            img = Image.frombuffer(
+                "RGBA" if bpp == 4 else "RGB",
+                (w, hh), raw[int(bi_size):],
+                "raw", ("BGRA" if bpp == 4 else "BGR"), stride, 1)
+            if bmih.biHeight > 0:      # 正高度 = 自下而上
+                img = img.transpose(Image.FLIP_TOP_BOTTOM)
+            buf = _io.BytesIO()
+            img.save(buf, format="PNG", optimize=False)
+            out = buf.getvalue()
+            if len(out) > MAX_IMAGE:
+                log.info("clipboard image too large (%d > %d), skipped",
+                         len(out), MAX_IMAGE)
+                return b""
+            log.info("clipboard image read: %dx%d -> %d bytes PNG",
+                     w, hh, len(out))
+            return out
+        except Exception as e:
+            log.debug("read_image_png failed: %s", e)
+            return b""
+
+    def write_image_png(self, data: bytes) -> bool:
+        """把 PNG 字节写进 Windows 剪贴板（转成 CF_DIB）。
+
+        必须转 DIB：Windows 剪贴板不认 PNG，只认 CF_DIB / CF_BITMAP。
+        """
+        if not data:
+            return False
+        if len(data) > MAX_IMAGE:
+            log.info("skip writing image: %d > %d", len(data), MAX_IMAGE)
+            return False
+        try:
+            import ctypes
+            import io as _io
+            from PIL import Image
+
+            img = Image.open(_io.BytesIO(data)).convert("RGB")
+            w, h = img.size
+            # PIL 的 BMP 输出 = BITMAPFILEHEADER(14) + BITMAPINFOHEADER + 像素
+            # CF_DIB 要的是去掉 14 字节文件头的部分
+            buf = _io.BytesIO()
+            img.save(buf, format="BMP")
+            bmp = buf.getvalue()
+            dib = bmp[14:]
+
+            u32 = ctypes.windll.user32
+            k32 = ctypes.windll.kernel32
+            GMEM_MOVEABLE = 0x0002
+            CF_DIB = 8
+
+            if not u32.OpenClipboard(None):
+                return False
+            try:
+                u32.EmptyClipboard()
+                h = k32.GlobalAlloc(GMEM_MOVEABLE, len(dib))
+                if not h:
+                    return False
+                ptr = k32.GlobalLock(h)
+                if not ptr:
+                    return False
+                try:
+                    ctypes.memmove(ptr, dib, len(dib))
+                finally:
+                    k32.GlobalUnlock(h)
+                if not u32.SetClipboardData(CF_DIB, h):
+                    return False
+            finally:
+                u32.CloseClipboard()
+            log.info("clipboard image written: %dx%d", w, h)
+            return True
+        except Exception as e:
+            log.warning("write_image_png failed: %s", e)
+            return False
 
     # ------------------------------------------------------------ 生命周期
     def start(self):

@@ -92,6 +92,27 @@ class WebRtcHost:
     # ---------------------------------------------------------- 启动
     async def start(self):
         self.loop = asyncio.get_running_loop()
+
+        # ★ 注册「被控方主动断开」回调
+        #
+        # UI 线程（悬浮提示条的「断开」按钮）拿不到 SessionManager，
+        # 所以这里把 hangup 投递函数放进 RUNTIME，UI 直接调。
+        # 用 run_coroutine_threadsafe 把协程投到 asyncio 线程执行。
+        try:
+            from config import RUNTIME
+            _loop = self.loop
+            _mgr = self.manager
+
+            def _hangup():
+                log.warning("[SECURITY] hangup requested from UI")
+                asyncio.run_coroutine_threadsafe(
+                    _mgr.close_peer("kicked by host user"), _loop)
+
+            RUNTIME["hangup"] = _hangup
+            log.info("hangup handler registered")
+        except Exception as e:
+            log.warning("register hangup failed: %s", e)
+
         # 1) 屏幕尺寸（信令 welcome 里就要用）
         w, h = probe_screen_size()
         rt_set(screen_w=w, screen_h=h)
