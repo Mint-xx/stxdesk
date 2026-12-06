@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import re
+import hashlib
 import socket
 import sys
 import threading
@@ -15,7 +17,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "stxdesk"
-VERSION = "0.1.5"
+VERSION = "0.1.6"
 
 # ---------------------------------------------------------------- 路径
 #
@@ -192,15 +194,102 @@ DEFAULTS = {
     "input_enabled": True,
     # 隐私：会话建立后自动开启黑屏防窥 + 键鼠锁
     "privacy_on_connect": False,
+    # 会话行为
+    "clipboard": True,
+    "audio": False,
+    # 关闭主窗口时的行为：tray（最小化到托盘）/ quit（退出）/ ask（询问）
+    "close_behavior": "tray",
+    # 编码器偏好：auto / hardware / software
+    "encoder_mode": "auto",
     # 日志
     "log_level": "INFO",
 }
 
 
-def _default_device_id() -> str:
-    """9 位数字设备号，方便手输 / 口播。"""
-    return "".join(secrets.choice("0123456789") for _ in range(9))
+def _machine_fingerprint() -> str:
+    """机器指纹：同一台机器永远返回同一个值。
 
+    ★ 为什么不用随机数
+    ------------------
+    早期 `_default_device_id()` 用 `secrets.token_hex` 随机生成。
+    一旦 `data/config.json` 丢失（重装、换目录、被安全软件删），
+    设备号就变了 —— 用户手机里存的号全部失效，必须重新配对。
+
+    用户反馈的「每次更新码都要变」就是这个原因。
+
+    ★ 用什么做指纹
+    --------------
+    Windows: `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid`
+             （安装系统时生成，重装系统才变）
+    Linux/macOS: `/etc/machine-id` 或 `ioreg` 的 IOPlatformUUID
+
+    加用户名做盐：同一台机器不同用户有不同设备号（合理，
+    因为配置是 per-user 的）。加固定前缀避免泄露原始 GUID。
+
+    ★ 为什么是 9 位数字
+    -------------------
+    与旧版本格式一致（用户熟悉的 080555765 这种）。
+    用 SHA256 取前 8 字节转十进制，再取模 10^9。
+    """
+    raw = ""
+    try:
+        if sys.platform == "win32":
+            import winreg
+            with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"SOFTWARE\Microsoft\Cryptography",
+                    0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+                raw = str(winreg.QueryValueEx(k, "MachineGuid")[0])
+        elif sys.platform == "darwin":
+            import subprocess
+            r = subprocess.run(
+                ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                capture_output=True, timeout=5)
+            m = re.search(rb'"IOPlatformUUID"\s*=\s*"([^"]+)"',
+                          r.stdout or b"")
+            if m:
+                raw = m.group(1).decode("ascii", "ignore")
+        else:
+            for p in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+                try:
+                    with open(p) as f:
+                        raw = f.read().strip()
+                    if raw:
+                        break
+                except Exception:
+                    continue
+    except Exception as e:
+        print("[config] machine fingerprint failed:", e)
+
+    if not raw:
+        # 全都拿不到：退回用户名 + 主机名（弱一些但比随机好）
+        raw = "%s@%s" % (os.environ.get("USERNAME") or
+                         os.environ.get("USER") or "",
+                         socket.gethostname())
+
+    user = (os.environ.get("USERNAME") or os.environ.get("USER") or "u")
+    seed = ("stxdesk-v1|%s|%s" % (raw, user.lower())).encode("utf-8")
+    digest = hashlib.sha256(seed).digest()
+    # 取前 8 字节 → 十进制 → 取模 10^9（9 位）
+    n = int.from_bytes(digest[:8], "big") % 1_000_000_000
+    return "%09d" % n
+
+
+def _default_device_id() -> str:
+    """生成设备号。优先用机器指纹（稳定），失败才随机。"""
+    try:
+        return _machine_fingerprint()
+    except Exception:
+        return "%09d" % (secrets.randbelow(10 ** 9))
+
+
+def _default_pin() -> str:
+    """访问码：6 位数字，每次启动若 config 里没有则生成新的。
+
+    ★ 这个**故意**不派生 —— 访问码是安全凭据，应该能换。
+      但它存在 config.json 里，只要 config 不丢就不变。
+    """
+    return "%06d" % (secrets.randbelow(10 ** 6))
 
 def _default_pin() -> str:
     return "".join(secrets.choice("0123456789") for _ in range(6))
@@ -219,22 +308,56 @@ class Config:
     def load(self) -> dict:
         with self._lock:
             data = dict(DEFAULTS)
+            existed = False
             if self._path.exists():
+                existed = True
                 try:
                     raw = json.loads(self._path.read_text(encoding="utf-8"))
                     if isinstance(raw, dict):
                         data.update(raw)
                 except Exception as e:            # 配置坏了不能让程序起不来
                     print("[config] load failed:", e)
-            # 生成一次性标识
+
+            # ---- 设备号
+            #
+            # ★ 关键：已有值绝不覆盖
+            # ----------------------
+            # v0.1.6 起新装用户用「机器指纹派生」生成设备号
+            # （同一台机器永远同一个号，config 丢了也能恢复）。
+            #
+            # 但**已装用户**的 config.json 里是旧版随机生成的值，
+            # 必须原样保留 —— 否则升级一次设备号就变了，
+            # 手机里存的号全部失效（这正好是用户反馈的问题）。
+            #
+            # 所以这里的判断是 `if not data.get("device_id")`：
+            # 有值就保留，没值才派生。
             if not data.get("device_id"):
                 data["device_id"] = _default_device_id()
+                data["_device_id_source"] = "derived"
+            elif not data.get("_device_id_source"):
+                # 旧配置：标记来源，UI 可以提示「这是历史设备号」
+                data["_device_id_source"] = "legacy"
+
             if not data.get("pin"):
                 data["pin"] = _default_pin()
             if not data.get("device_name"):
                 data["device_name"] = socket.gethostname()
+
+            # ---- 配置迁移：补齐 v0.1.6 新增的键
+            #
+            # 老版本的 config.json 里没有 clipboard / audio 这些键。
+            # 不补的话 `_load_settings` 读不到 → 界面显示成默认值，
+            # 用户以为「设置没保存」。
+            for k, v in DEFAULTS.items():
+                if k not in data:
+                    data[k] = v
+
             self._data = data
             self._save()
+            if existed:
+                print("[config] loaded from %s (device_id=%s, source=%s)"
+                      % (self._path, data.get("device_id"),
+                         data.get("_device_id_source")))
             return data
 
     def _save(self):

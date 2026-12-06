@@ -281,6 +281,7 @@ class WebRtcManager(
                 state: PeerConnection.IceConnectionState?,
             ) {
                 log("ice: $state")
+                com.stxdesk.remote.util.AppLog.i("ICE", "state=$state")
                 when (state) {
                     PeerConnection.IceConnectionState.CONNECTED,
                     PeerConnection.IceConnectionState.COMPLETED ->
@@ -405,6 +406,12 @@ class WebRtcManager(
         }
         conn.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(desc: SessionDescription?) {
+                    com.stxdesk.remote.util.AppLog.i("SDP",
+                        "offer created, type=${desc?.type} "
+                            + "len=${desc?.description?.length ?: 0}")
+                    com.stxdesk.remote.util.AppLog.d("SDP",
+                        "offer sdp head: "
+                            + (desc?.description?.take(300) ?: "null"))
                 desc ?: return
                 conn.setLocalDescription(object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
@@ -438,6 +445,8 @@ class WebRtcManager(
 
     // ------------------------------------------------------------ 远端 SDP / ICE
     fun onRemoteSdp(type: String, sdp: String) {
+        com.stxdesk.remote.util.AppLog.i("SDP",
+            "onRemoteSdp type=$type len=${sdp.length}")
         val conn = pc ?: return
         if (type != "answer") {
             log("unexpected sdp type: $type")
@@ -497,6 +506,12 @@ class WebRtcManager(
         if (videoTrack === track) return
         videoTrack = track
         track.setEnabled(true)
+        // 诊断：证明真的收到了远端视频轨
+        com.stxdesk.remote.util.AppLog.i("VIDEO",
+            "received remote video track: ${track.id()} "
+                + "enabled=${track.enabled()} state=${track.state()}")
+        com.stxdesk.remote.util.AppLog.i("VIDEO",
+            "renderer attached=${renderer != null}")
         renderer?.let { bindTrack(it, track) }
         startStatsLoop()
     }
@@ -520,6 +535,8 @@ class WebRtcManager(
             }
             view.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
             track.addSink(view)
+            com.stxdesk.remote.util.AppLog.i("VIDEO",
+                "renderer bind ok: ${view.width}x${view.height}")
             log("renderer bound")
         }.onFailure { log("renderer bind failed: ${it.message}") }
     }

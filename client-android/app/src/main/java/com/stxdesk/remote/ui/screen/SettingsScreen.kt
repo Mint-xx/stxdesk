@@ -95,6 +95,7 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
     var permTick by remember { mutableStateOf(0) }
     var checking by remember { mutableStateOf(false) }
     var updateMsg by remember { mutableStateOf("") }
+    var uploadMsg by remember { mutableStateOf("") }
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ ->
@@ -247,16 +248,39 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
                     hostDirty = false
                 }
                 ActionChip("恢复默认", modifier = Modifier.weight(1f)) {
-                    hostDraft = ""
-                    portDraft = defaultPort.toString()
-                    tlsDraft = defaultTls
+                    // ★ 恢复出厂值，不是清空
+                    //
+                    // 用户原话：「恢复默认为什么是直接清除选项而不是
+                    // 将现在的改成出厂自己的，如服务器从其他服务器
+                    // 变成 xiaoxue1.cc.cd 那个」。
+                    //
+                    // 清空 = 让用户自己填，等于什么都没做。
+                    // 出厂时确实有确定值（FactoryDefaults），点一下
+                    // 就该回到刚装好的状态。
+                    hostDraft = com.stxdesk.remote.data.FactoryDefaults
+                        .SIGNAL_HOST
+                    portDraft = com.stxdesk.remote.data.FactoryDefaults
+                        .SIGNAL_PORT.toString()
+                    tlsDraft = com.stxdesk.remote.data.FactoryDefaults
+                        .SIGNAL_TLS
                     hostDirty = true
                     scope.launch {
-                        store.setHost("")
-                        store.setPort(defaultPort)
-                        store.setTls(defaultTls)
+                        store.setHost(com.stxdesk.remote.data.FactoryDefaults
+                            .SIGNAL_HOST)
+                        store.setPort(com.stxdesk.remote.data.FactoryDefaults
+                            .SIGNAL_PORT)
+                        store.setTls(com.stxdesk.remote.data.FactoryDefaults
+                            .SIGNAL_TLS)
                     }
-                    s = s.copy(host = "", port = defaultPort, tls = defaultTls)
+                    s = s.copy(
+                        host = com.stxdesk.remote.data.FactoryDefaults
+                            .SIGNAL_HOST,
+                        port = com.stxdesk.remote.data.FactoryDefaults
+                            .SIGNAL_PORT,
+                        tls = com.stxdesk.remote.data.FactoryDefaults
+                            .SIGNAL_TLS,
+                    )
+                    updateMsg = "已恢复到出厂服务器配置"
                 }
             }
 
@@ -680,6 +704,19 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
             BtnRow("查看运行日志") {
                 ctx.startActivity(
                     android.content.Intent(ctx, LogActivity::class.java))
+            }
+            Spacer(Modifier.height(6.dp))
+            BtnRow("上传日志给开发者") {
+                scope.launch {
+                    uploadMsg = "正在上传…"
+                    uploadMsg = com.stxdesk.remote.util.LogUploader
+                        .upload(ctx)
+                }
+            }
+            if (uploadMsg.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(uploadMsg, color = Pal.TextSecondary,
+                    fontSize = 10.sp, lineHeight = 14.sp)
             }
             Spacer(Modifier.height(6.dp))
             BtnRow("清除访问码") {

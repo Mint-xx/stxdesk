@@ -386,6 +386,75 @@ def _has_port_rule(port: int, proto: str) -> bool:
     return rc == 0 and name in out
 
 
+def ensure_firewall(port: int) -> dict:
+    """确保防火墙规则存在（幂等）。
+
+    ★ 为什么需要这个
+    ----------------
+    用户反馈「每次打开都要手动点一下放行端口」。
+
+    根因：只有手动勾开关才加规则。没加的话每次启动监听
+    都会弹 Windows 安全警报，用户点「允许」只是加了一条**临时**
+    规则（或只对当前 profile 生效），下次换网络又弹。
+
+    ★ 为什么"先删后加"
+    -----------------
+    `netsh ... add rule name=X` 在同名规则已存在时**不报错也不更新**。
+    如果用户改过端口，旧规则（老端口）还在，新端口没放行，
+    表现为"加了也没用"。
+
+    先 `delete rule name=X` 再 `add`，保证规则内容是最新的。
+
+    ★ 没有管理员权限怎么办
+    ---------------------
+    返回 ok=False 但**不抛异常**。调用方静默处理，下次启动再试。
+    不能因为加不了规则就让程序起不来。
+    """
+    if not _is_win():
+        return {"ok": True, "detail": "非 Windows"}
+
+    exe = exe_path()
+    names = [APP_NAME,
+             "%s-TCP-%d" % (APP_NAME, port),
+             "%s-UDP-%d" % (APP_NAME, port)]
+
+    # 先删旧的（幂等；不存在时 rc != 0，忽略）
+    for n in names:
+        _run(["netsh", "advfirewall", "firewall", "delete",
+              "rule", "name=%s" % n])
+
+    if not is_admin():
+        return {"ok": False, "detail": "需要管理员权限（下次启动重试）",
+                "need_admin": True}
+
+    actions = []
+
+    # 程序级规则（覆盖所有端口，最省事）
+    rc, _o = _run(["netsh", "advfirewall", "firewall", "add", "rule",
+                   "name=%s" % APP_NAME, "dir=in", "action=allow",
+                   "program=%s" % exe, "enable=yes", "profile=any"])
+    actions.append(("program", rc == 0))
+
+    # 端口规则（TCP + UDP，WebRTC 必须 UDP）
+    for proto in ("TCP", "UDP"):
+        name = "%s-%s-%d" % (APP_NAME, proto, port)
+        rc, _o = _run(["netsh", "advfirewall", "firewall", "add", "rule",
+                       "name=%s" % name, "dir=in", "action=allow",
+                       "protocol=%s" % proto, "localport=%d" % port,
+                       "enable=yes", "profile=any"])
+        actions.append((proto, rc == 0))
+
+    ok_count = sum(1 for _, ok in actions if ok)
+    ok = ok_count == len(actions)
+    if ok:
+        log.info("[fw] 防火墙规则已确保（程序 + TCP/UDP %d）", port)
+    else:
+        log.warning("[fw] 部分规则失败：%s", actions)
+    return {"ok": ok,
+            "detail": "已放行 %d/%d 条规则" % (ok_count, len(actions)),
+            "actions": actions}
+
+
 def fix_firewall(port: int) -> dict:
     if not is_admin():
         return {"ok": False, "detail": "需要管理员权限",

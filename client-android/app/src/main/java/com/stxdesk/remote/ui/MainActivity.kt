@@ -92,6 +92,12 @@ class MainActivity : ComponentActivity() {
     }
     private val scanned = mutableStateOf<String?>(null)
 
+    /** 设备列表版本号：删除一条后自增，触发 Compose 重组重新读列表。 */
+    private val devicesRefresh = mutableStateOf(0)
+
+    /** DeviceStore 只用一份实例（它内部持有 DataStore 单例）。 */
+    private val deviceStore by lazy { DeviceStore.get(this) }
+
     // ---- 主题（从 DataStore 读，驱动全局配色）
     private var themeMode by mutableStateOf("dark")
     private var accentColor by mutableStateOf(0)
@@ -157,6 +163,14 @@ class MainActivity : ComponentActivity() {
                     onWol = {
                         startActivity(Intent(this, WakeOnLanActivity::class.java))
                     },
+                    refreshTick = devicesRefresh.value,
+                    onDeleteDevice = { id ->
+                        // 删除一条「我的设备」记录
+                        lifecycleScope.launch {
+                            deviceStore.remove(id)
+                            devicesRefresh.value++
+                        }
+                    },
                 )
             }
         }
@@ -172,6 +186,8 @@ fun HomeScreen(
     onScan: () -> Unit,
     onSettings: () -> Unit,
     onWol: () -> Unit,
+    onDeleteDevice: (String) -> Unit = {},
+    refreshTick: Int = 0,
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -188,7 +204,9 @@ fun HomeScreen(
 
     val deviceStore = remember { DeviceStore.get(ctx.applicationContext) }
 
-    LaunchedEffect(Unit) {
+    // refreshTick 变化时也要重跑：删除设备后需要刷新列表。
+    // 用 Unit 做 key 只在首次组合时跑一次，删除后列表不更新。
+    LaunchedEffect(Unit, refreshTick) {
         val s = store.snapshot()
         host = s.host
         deviceId = s.deviceId
@@ -444,6 +462,30 @@ fun HomeScreen(
                         }
                     }
                     Text("连接", color = Pal.Accent, fontSize = 12.sp)
+                    // ---- 删除
+                    //
+                    // 直接放一个图标而不是长按菜单：
+                    // 长按在 Compose 里要 combinedClickable + 弹窗，
+                    // 用户还不一定发现得了。一个 × 更直观。
+                    //
+                    // 点击区域用 30dp（略大于图标视觉），
+                    // 避免误触到整行的「连接」。
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        Modifier
+                            .size(30.dp)
+                            .clickable {
+                                onDeleteDevice(d.deviceId)
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            "×",
+                            color = Color(0xFF6B7789),
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
                 }
             }
         }

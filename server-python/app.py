@@ -309,6 +309,7 @@ def ensure_admin(extra_args: list | None = None) -> bool:
 
 
 def run_gui(port: int | None = None, start_hidden: bool = False,
+
             silent: bool = False) -> int:
     from PyQt5.QtCore import Qt, QTimer
     from PyQt5.QtGui import QIcon
@@ -321,6 +322,30 @@ def run_gui(port: int | None = None, start_hidden: bool = False,
     app.setApplicationName("stxdesk")
     app.setApplicationDisplayName("stxdesk")
     app.setQuitOnLastWindowClosed(False)     # 关窗口不退出，最小化到托盘
+
+    # ---- 自动确保防火墙规则（幂等）
+    #
+    # 用户反馈「每次打开都要手动点一下放行端口」。
+    # 根因：只有手动勾开关才加规则；没加的话每次启动监听端口
+    # 都会弹 Windows 安全警报，用户点「允许」只加临时规则，
+    # 换个网络又弹。
+    #
+    # 这里在启动时静默补齐（先删同名再加，保证端口是最新的）。
+    # 没有管理员权限则失败但不打扰 —— 下次以管理员身份启动会补上。
+    #
+    # 放线程里跑：netsh 要 1~2 秒，不能阻塞窗口显示。
+    def _ensure_fw():
+        try:
+            import diagnostics
+            from config import CFG
+            r = diagnostics.ensure_firewall(int(CFG.get("port")))
+            if not r.get("ok") and r.get("need_admin"):
+                log.info("[fw] 需要管理员权限才能自动放行，跳过")
+        except Exception as e:
+            log.warning("[fw] auto ensure failed: %s", e)
+
+    threading.Thread(target=_ensure_fw, daemon=True,
+                     name="FwEnsure").start()
     ic = _icon_path()
     if ic:
         app.setWindowIcon(QIcon(ic))

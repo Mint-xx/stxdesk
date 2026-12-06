@@ -34,6 +34,7 @@
 改成不带 --tray（正常打开主界面），并在对话框里说明。
 """
 import hashlib
+import io
 import json
 import os
 import sys

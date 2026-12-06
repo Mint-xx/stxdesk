@@ -592,6 +592,7 @@ class MainWindow(QMainWindow):
         # ★ 不能从配置读，必须问系统。
         #   用户可能手动删了注册表项，或换了电脑导出配置过来 ——
         #   配置说"开了"但实际没开，开关就会骗人。
+        self._load_settings()
         self._sync_system_switches()
 
         # 首个 QR 生成
@@ -664,6 +665,86 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_update.setText("已是最新版本（%s）" % cur)
             self._toast("ok", "已是最新版本")
+
+    # ------------------------------------------------------------ 设置回填
+    def _load_settings(self):
+        """把 CFG 里的值填回界面控件。
+
+        ★ 为什么必须有这个
+        ------------------
+        早期 `_build()` 里控件全是硬编码默认值：
+
+            self.cmb_fps.setCurrentIndex(0)      # 永远 30fps
+            self.sld_bitrate.setValue(8000)      # 永远 8000
+            self.chk_clip.setChecked(True)       # 永远勾选
+
+        而 `_wire()` 里有 `.connect(...)` 把变更写进 CFG —— 所以
+        **改动能存**。但启动时从来不读回 → 用户看到的是默认值，
+        以为「设置没保存」。
+
+        这是「只写不读」的典型 bug。
+
+        ★ 为什么用 blockSignals
+        -----------------------
+        填值时如果触发 `toggled`/`valueChanged`，会反过来调
+        `CFG.set()` 把刚填进去的值再写一遍。虽然结果一样，
+        但会产生大量磁盘写入（每次启动几十次），而且
+        如果某个 setter 有副作用（比如重启服务）会出问题。
+        """
+        from config import CFG
+
+        widgets = [
+            self.cmb_fps, self.cmb_width, self.sld_bitrate,
+            self.chk_clip, self.chk_audio,
+            self.cmb_close, self.cmb_encoder,
+        ]
+        for w in widgets:
+            try:
+                w.blockSignals(True)
+            except Exception:
+                pass
+
+        try:
+            # ---- 帧率
+            fps = int(CFG.get("fps") or 30)
+            idx = self.cmb_fps.findData(fps)
+            if idx >= 0:
+                self.cmb_fps.setCurrentIndex(idx)
+
+            # ---- 最大宽度
+            width = int(CFG.get("max_width") or 1920)
+            idx = self.cmb_width.findData(width)
+            if idx >= 0:
+                self.cmb_width.setCurrentIndex(idx)
+
+            # ---- 码率
+            kbps = int(CFG.get("video_bitrate_kbps") or 8000)
+            self.sld_bitrate.setValue(max(1000, min(20000, kbps)))
+            self.lbl_bitrate.setText("%.1f Mbps" % (kbps / 1000.0))
+
+            # ---- 剪贴板 / 音频
+            self.chk_clip.setChecked(bool(CFG.get("clipboard", True)))
+            self.chk_audio.setChecked(bool(CFG.get("audio", False)))
+
+            # ---- 关闭行为
+            cb = str(CFG.get("close_behavior") or "tray")
+            idx = self.cmb_close.findData(cb)
+            if idx >= 0:
+                self.cmb_close.setCurrentIndex(idx)
+
+            # ---- 编码器
+            enc = str(CFG.get("encoder_mode") or "auto")
+            idx = self.cmb_encoder.findData(enc)
+            if idx >= 0:
+                self.cmb_encoder.setCurrentIndex(idx)
+        except Exception as e:
+            log.warning("load settings failed: %s", e)
+        finally:
+            for w in widgets:
+                try:
+                    w.blockSignals(False)
+                except Exception:
+                    pass
 
     # ------------------------------------------------------------ 系统设置开关
     #
