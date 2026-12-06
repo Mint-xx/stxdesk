@@ -645,6 +645,25 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
                     checking = false
                 }
             }
+            // ---- 立即更新（APK 自更新）
+            //
+            // 用系统 DownloadManager 下载（通知栏有进度），
+            // 完成后 FileProvider 交给系统安装器。
+            // 比自绘进度条可靠：断点续传、重试、App 被杀也能下完。
+            //
+            // 只在"检查出有新版"时显示，避免用户误以为随时能更新。
+            if (updateMsg.startsWith("发现新版本")) {
+                Spacer(Modifier.height(8.dp))
+                ActionChip("立即更新", primary = true,
+                    modifier = Modifier.fillMaxWidth()) {
+                    com.stxdesk.remote.update.ApkUpdater.start(
+                        ctx,
+                        "https://github.com/Mint-xx/stxdesk/releases/" +
+                            "latest/download/stxdesk.apk",
+                    ) { msg -> updateMsg = msg }
+                }
+            }
+
             if (updateMsg.isNotBlank()) {
                 Spacer(Modifier.height(6.dp))
                 Text(

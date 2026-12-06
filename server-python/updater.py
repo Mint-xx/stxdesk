@@ -144,7 +144,11 @@ def download(url: str, expected_sha: str = "",
     """下载到 update dir，校验 sha256。"""
     if not _host_ok(url):
         return {"ok": False, "error": "更新源不在白名单: %s" % url}
-    dest = update_dir() / "stxdesk-new.exe"
+    # 按 URL 后缀决定目标文件名（zip 或 exe）
+    if str(url).lower().endswith(".zip"):
+        dest = update_dir() / "stxdesk-new.zip"
+    else:
+        dest = update_dir() / "stxdesk-new.exe"
     tmp = dest.with_suffix(".part")
     sha = hashlib.sha256()
     got = 0
@@ -190,7 +194,12 @@ def download(url: str, expected_sha: str = "",
 
 # ---------------------------------------------------------------- 应用
 def apply(new_exe: str = "", restart: bool = True,
-          args: t.Sequence[str] = ("--tray",)) -> dict:
+          args: t.Sequence[str] = ()) -> dict:
+    # ★ 默认不加 --tray
+    #
+    # 早期默认 ("--tray",)，更新完静默进托盘 —— 用户点了「立即重启」
+    # 结果什么都没看到，以为更新失败。
+    # 现在默认正常打开主界面，明确告诉用户"更新完成了"。
     """写 updater.bat 并拉起，然后调用方应立即退出主进程。
 
     注意：本函数**不会**自己退出进程，返回 ok 后调用方要 os._exit()
@@ -303,3 +312,142 @@ def auto_check(manifest_url: str = DEFAULT_MANIFEST,
     d = download(r["url"], r.get("sha256", ""))
     r["download"] = d
     return r
+
+
+# ---------------------------------------------------------------- zip 更新
+def apply_zip(zip_path: str = "", restart: bool = True,
+              args: t.Sequence[str] = ()) -> dict:
+    """用 onedir zip 更新（我们的正式发布形态）。
+
+    为什么不用 apply()
+    ------------------
+    `apply()` 是"替换单个 exe"。但 stxdesk 是 **onedir** 打包：
+      stxdesk-host.exe (11.9 MB) + _internal/ (418 MB, 3100 个文件)
+    只换 exe 会缺依赖，起不来。
+
+    流程
+    ====
+      1. 下载的 zip 在临时目录
+      2. 写一个 bat：
+         · 等主进程退出
+         · 备份当前 _internal → _internal.old
+         · 解压 zip 到安装目录（覆盖）
+         · 失败则从 .old 回滚
+         · 启动新版本
+      3. 主进程退出，bat 接管
+
+    为什么用 bat 而不是 Python 解压
+    ------------------------------
+    Python 解压时需要主进程活着，但主进程正在跑
+    stxdesk-host.exe 本身 —— 不能覆盖正在运行的文件。
+    必须由外部进程（bat + tar/powershell）在退出后做。
+    """
+    src = Path(zip_path) if zip_path else update_dir() / "stxdesk-new.zip"
+    if not src.exists():
+        return {"ok": False, "error": "更新包不存在: %s" % src}
+
+    if not getattr(sys, "frozen", False):
+        return {"ok": False,
+                "error": "开发模式下不执行替换（只在打包后的 exe 里生效）"}
+
+    target_dir = app_dir()
+    exe = target_dir / "stxdesk-host.exe"
+    bat = update_dir() / "apply_zip_update.bat"
+    log_path = update_dir() / "update.log"
+    argline = " ".join(args)
+
+    # bat 里用 PowerShell 解压（Windows 10 自带 Expand-Archive）
+    script = f"""@echo off
+chcp 936 >nul
+echo [%date% %time%] zip updater start >> "{log_path}"
+
+rem ---- 等主进程退出（最多 60 秒）
+set /a n=0
+:wait
+tasklist /FI "PID eq {os.getpid()}" 2>nul | find "{os.getpid()}" >nul
+if not errorlevel 1 (
+  set /a n+=1
+  if %n% GEQ 120 goto giveup
+  ping -n 1 -w 500 127.0.0.1 >nul
+  goto wait
+)
+echo [%date% %time%] old process gone >> "{log_path}"
+
+rem ---- 备份 _internal（只备份一次，避免反复升级越滚越大）
+if exist "{target_dir}\_internal.old" rmdir /s /q "{target_dir}\_internal.old" >> "{log_path}" 2>&1
+if exist "{target_dir}\_internal" (
+  move /y "{target_dir}\_internal" "{target_dir}\_internal.old" >> "{log_path}" 2>&1
+  if errorlevel 1 (
+    echo [%date% %time%] backup failed >> "{log_path}"
+    goto giveup
+  )
+)
+rem 备份 exe
+if exist "{target_dir}\stxdesk-host.exe.old" del /f /q "{target_dir}\stxdesk-host.exe.old" >> "{log_path}" 2>&1
+move /y "{target_dir}\stxdesk-host.exe" "{target_dir}\stxdesk-host.exe.old" >> "{log_path}" 2>&1
+echo [%date% %time%] backup ok >> "{log_path}"
+
+rem ---- 解压
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+ "try {{ Expand-Archive -LiteralPath '{src}' -DestinationPath '{target_dir}' -Force -ErrorAction Stop; exit 0 }} catch {{ exit 1 }}" >> "{log_path}" 2>&1
+if errorlevel 1 (
+  echo [%date% %time%] extract failed, rolling back >> "{log_path}"
+  if exist "{target_dir}\_internal.old" (
+    rmdir /s /q "{target_dir}\_internal" >> "{log_path}" 2>&1
+    move /y "{target_dir}\_internal.old" "{target_dir}\_internal" >> "{log_path}" 2>&1
+  )
+  if exist "{target_dir}\stxdesk-host.exe.old" (
+    move /y "{target_dir}\stxdesk-host.exe.old" "{target_dir}\stxdesk-host.exe" >> "{log_path}" 2>&1
+  )
+  goto giveup
+)
+echo [%date% %time%] extract ok >> "{log_path}"
+
+rem ---- 清理备份
+if exist "{target_dir}\_internal.old" rmdir /s /q "{target_dir}\_internal.old" >> "{log_path}" 2>&1
+if exist "{target_dir}\stxdesk-host.exe.old" del /f /q "{target_dir}\stxdesk-host.exe.old" >> "{log_path}" 2>&1
+
+echo [%date% %time%] updated ok, restarting >> "{log_path}"
+start "" "{exe}" {argline}
+goto done
+
+:giveup
+echo [%date% %time%] update aborted, restarting old >> "{log_path}"
+start "" "{exe}" {argline}
+
+:done
+(goto) 2>nul
+"""
+
+    try:
+        # ★ bat 必须 GBK + CRLF
+        bat.write_bytes(script.replace("\n", "\r\n").encode(
+            "gbk", "replace"))
+    except Exception as e:
+        return {"ok": False, "error": "写 bat 失败: %s" % e}
+
+    try:
+        # DETACHED_PROCESS：主进程退出后 bat 继续跑
+        subprocess.Popen(
+            ["cmd.exe", "/c", str(bat)],
+            creationflags=DETACHED_PROCESS | CREATE_NO_WINDOW,
+            close_fds=True,
+        )
+    except Exception as e:
+        return {"ok": False, "error": "启动 bat 失败: %s" % e}
+
+    log.info("apply_zip: bat launched, %s -> %s", src, target_dir)
+    return {"ok": True, "log": str(log_path)}
+
+
+def detect_update_kind(info: dict) -> str:
+    """根据清单判断更新方式：zip / exe / none。"""
+    url = str(info.get("url") or "")
+    exe_url = str(info.get("exe_url") or "")
+    if url.lower().endswith(".zip"):
+        return "zip"
+    if exe_url.lower().endswith(".exe"):
+        return "exe"
+    if url.lower().endswith(".exe"):
+        return "exe"
+    return "none"

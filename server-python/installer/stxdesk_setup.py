@@ -43,7 +43,7 @@ from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "stxdesk"
 APP_DESC = "P2P 远程控制 · 手机控制电脑"
-APP_VER = "0.1.4"
+APP_VER = "0.1.5"
 APP_EXE = "stxdesk-host.exe"
 PUBLISHER = "Mint-xx"
 REG_UNINST = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\stxdesk"
@@ -352,6 +352,10 @@ class Installer:
         # 兼容旧代码里对 upgrade_mode 的引用
         self.upgrade_mode = self.mode in (MODE_UPGRADE, MODE_REPAIR)
 
+        # 工作线程 → 主线程的消息队列
+        import queue as _queue
+        self._q = _queue.Queue()
+
         self._build()
 
         if self.mode != MODE_FRESH:
@@ -592,12 +596,49 @@ class Installer:
                 d = os.path.join(d, APP_NAME)
             self.var_dir.set(d)
 
-    def status(self, txt, pct=None):
-        self.lb_status.configure(text=txt)
-        if pct is not None:
-            self.bar["value"] = max(0, min(100, pct))
+    def _set_status(self, txt, pct=None):
+        """★ 只能在主线程调用 —— 真正操作控件的地方。"""
         try:
-            self.root.update_idletasks()
+            self.lb_status.configure(text=txt)
+            if pct is not None:
+                self.bar["value"] = max(0, min(100, pct))
+        except Exception:
+            pass
+
+    def status(self, txt, pct=None):
+        """★ 线程安全入口：工作线程调这个，只入队不碰控件。
+
+        为什么不能直接改控件
+        --------------------
+        Tk 不是线程安全的。从工作线程调 `widget.configure()`
+        或 `root.update_idletasks()` 会死锁 —— 表现为进度条卡在
+        某一步再也不动（用户反馈「卡在正在关闭正在运行的程序」）。
+
+        正确做法：工作线程只往 queue 塞消息，主线程 root.after
+        轮询消费。
+        """
+        try:
+            self._q.put(("status", txt, pct))
+        except Exception:
+            pass
+
+    def _pump_queue(self):
+        """主线程轮询：消费工作线程发来的 UI 更新请求。"""
+        try:
+            for _ in range(50):        # 单次最多处理 50 条，避免饿死主循环
+                kind, *args = self._q.get_nowait()
+                if kind == "status":
+                    self._set_status(*args)
+                elif kind == "finish":
+                    self._finish_ui(*args)
+                elif kind == "fail":
+                    self._fail(*args)
+                elif kind == "done":
+                    self._on_done(*args)
+        except Exception:
+            pass                        # queue.Empty 或解码失败都忽略
+        try:
+            self.root.after(80, self._pump_queue)
         except Exception:
             pass
 
@@ -747,12 +788,12 @@ class Installer:
                 self._firewall(target)
 
             self.status("安装完成", 100)
-            self.root.after(0, lambda: self._finish_ui(target))
+            self._q.put(("finish", target))
 
         except Exception as e:
             import traceback
             tb = traceback.format_exc()
-            self.root.after(0, lambda: self._fail(e, tb))
+            self._q.put(("fail", e, tb))
 
     def _finish_ui(self, target: str):
         self.btn_install.configure(text="完成", state="normal",
@@ -853,68 +894,32 @@ class Installer:
         return failed
 
 
-    def _probe_version_via_health(self, exe: str, timeout: float = 12.0):
-        """启一个临时实例查 /health 拿版本号。
-
-        ★ 为什么不用 `--inspect`
-        ------------------------
-        `--inspect` 用 print() 输出 JSON，但 windowed exe（console=False）
-        的 `sys.stdout` 是 None，print 静默丢弃 → 读到空。
-
-        改用 HTTP：`--headless` 会起信令服务，/health 返回
-        config.VERSION（权威值，不是解析出来的）。
-
-        端口用高位随机数避免和主程序冲突。
-        """
-        import random
-        import urllib.request
-        import json as _json
-
-        port = random.randint(40000, 60000)
-        proc = None
-        try:
-            proc = subprocess.Popen(
-                [exe, "--headless", "--port", str(port),
-                 "--seconds", "25"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=CREATE_NO_WINDOW)
-
-            deadline = time.time() + timeout
-            url = "http://127.0.0.1:%d/health" % port
-            while time.time() < deadline:
-                if proc.poll() is not None:
-                    return ""      # 进程已退出，起不来
-                try:
-                    with urllib.request.urlopen(url, timeout=1.5) as r:
-                        d = _json.loads(r.read().decode("utf-8"))
-                        return str(d.get("version") or "")
-                except Exception:
-                    time.sleep(0.4)
-            return ""
-        except Exception as e:
-            log("probe version failed: %s" % e)
-            return ""
-        finally:
-            try:
-                if proc is not None and proc.poll() is None:
-                    subprocess.run(
-                        ["taskkill", "/F", "/PID", str(proc.pid)],
-                        capture_output=True, timeout=10,
-                        creationflags=CREATE_NO_WINDOW)
-            except Exception:
-                pass
-
     def _verify_installed_version(self, target: str) -> tuple:
-        """校验安装目录里 exe 的实际版本。
+        """校验安装结果：落盘文件的哈希 == payload 里的哈希。
 
-        @return (实际版本, 是否与 APP_VER 一致)
+        ★ 为什么不再启动 exe 探测版本
+        -----------------------------
+        v0.1.5 起 exe manifest 是 `requireAdministrator`。
+        安装器自身没有 uac_admin（要能在普通权限下跑），
+        所以 subprocess 启动它会被系统拒绝，`/health` 永远超时。
+
+        改成哈希比对：要验证的本质是「文件真的被覆盖了」，
+        不是「这个 exe 能跑」。哈希一致 = 字节级一致，
+        比"能起进程"更严格（连文件损坏都能抓）。
+
+        @return (实际哈希前 16 位, 是否一致)
         """
         exe = os.path.join(target, APP_EXE)
         if not os.path.exists(exe):
             return "", False
-        v = self._probe_version_via_health(exe)
-        return v, (v == APP_VER)
+
+        got = _file_sha256(exe)
+        want = _payload_exe_hash(self.payload) if self.payload else ""
+
+        if not want:
+            # payload 里读不到 exe → 无法校验，按"主程序存在"放行
+            return got[:16], True
+        return got[:16], (got == want)
 
     def _write_uninstaller(self, target: str):
         """卸载器 = 复制安装器自身，用 --uninstall 参数触发。
@@ -1112,6 +1117,8 @@ class Installer:
         self.root.destroy()
 
     def run(self):
+        # 启动队列轮询（工作线程的 UI 更新由它消费）
+        self.root.after(80, self._pump_queue)
         self.root.mainloop()
 
 
@@ -1300,51 +1307,42 @@ def main():
     return 0
 
 
-def _probe_version_static(target: str) -> str:
-    """起临时实例查 /health 拿版本（模块级，供 _silent_install 用）。
-
-    为什么要模块级而不是复用 Installer 的方法：
-      _silent_install 是无界面路径，不构造 Installer 对象。
-      复制一份小函数比搞复杂的继承干净。
-    """
-    import random
-    import urllib.request
-    import json as _json
-
-    exe = os.path.join(target, APP_EXE)
-    if not os.path.exists(exe):
-        return ""
-
-    port = random.randint(40000, 60000)
-    proc = None
+def _file_sha256(path: str) -> str:
+    """算文件 SHA256（分块读，避免 12 MB 一次进内存）。"""
+    import hashlib
+    h = hashlib.sha256()
     try:
-        proc = subprocess.Popen(
-            [exe, "--headless", "--port", str(port), "--seconds", "25"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=CREATE_NO_WINDOW)
-        deadline = time.time() + 12.0
-        url = "http://127.0.0.1:%d/health" % port
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                return ""
-            try:
-                with urllib.request.urlopen(url, timeout=1.5) as r:
-                    return str(_json.loads(
-                        r.read().decode("utf-8")).get("version") or "")
-            except Exception:
-                time.sleep(0.4)
-        return ""
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
     except Exception:
         return ""
-    finally:
-        try:
-            if proc is not None and proc.poll() is None:
-                subprocess.run(
-                    ["taskkill", "/F", "/PID", str(proc.pid)],
-                    capture_output=True, timeout=10,
-                    creationflags=CREATE_NO_WINDOW)
-        except Exception:
-            pass
+
+
+def _payload_exe_hash(payload: str, member: str = "") -> str:
+    """从 payload.zip 里读出指定成员的 SHA256。
+
+    为什么要从包里读而不是读源目录
+    ------------------------------
+    安装器是独立分发的（171 MB 单文件），运行时只有 payload.zip。
+    源目录 `server-python/dist/` 在用户机器上不存在。
+    """
+    import hashlib
+    import zipfile
+
+    member = member or APP_EXE
+    try:
+        with zipfile.ZipFile(payload) as z:
+            if member not in z.namelist():
+                return ""
+            h = hashlib.sha256()
+            with z.open(member) as f:
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+    except Exception:
+        return ""
 
 
 def _silent_install(payload: str, target: str) -> bool:
@@ -1375,6 +1373,68 @@ def _silent_install(payload: str, target: str) -> bool:
             L("FAIL: payload missing")
             return False
 
+        # ---- 先杀主程序（交互路径已有，静默路径之前漏了）
+        #
+        # 实测：主程序运行中重装时，_internal/ 下 162 个 .pyd/.dll
+        # 会因文件锁报 Errno 13 Permission denied，
+        # 只有 3011/3173 解压成功。
+        #
+        # ★ 更麻烦的情况：v0.1.5 起 exe manifest 是
+        #   requireAdministrator。如果它以管理员权限运行，
+        #   而安装器是普通权限 → taskkill 直接 Access denied，
+        #   静默失败，文件照样锁着。
+        #
+        # 所以这里要：
+        #   1) 试 taskkill，检查返回码
+        #   2) 失败则用 wmic 再试一次（不同 API，有时能过）
+        #   3) 还失败 → 明确报错让用户手动关，不要静默跳过
+        try:
+            if _is_win():
+                stopped = False
+                for cmd in (
+                    ["taskkill", "/F", "/F", "/IM", APP_EXE],
+                    ["wmic", "process", "where",
+                     "name='%s'" % APP_EXE, "call", "terminate"],
+                ):
+                    try:
+                        r = subprocess.run(
+                            cmd, capture_output=True, timeout=20,
+                            creationflags=CREATE_NO_WINDOW)
+                        out = ((r.stdout or b"") +
+                               (r.stderr or b"")).decode("gbk", "replace")
+                        L("kill via %s: rc=%d %s"
+                          % (cmd[0], r.returncode, out.strip()[:120]))
+                        if r.returncode == 0:
+                            stopped = True
+                            break
+                    except Exception as e:
+                        L("kill via %s except: %s" % (cmd[0], e))
+
+                if stopped:
+                    time.sleep(2.0)      # 等文件句柄释放
+                    L("kill done")
+                else:
+                    # 检查进程是否真的还在
+                    still = False
+                    try:
+                        r = subprocess.run(
+                            ["tasklist", "/FI", "IMAGENAME eq " + APP_EXE],
+                            capture_output=True, timeout=15,
+                            creationflags=CREATE_NO_WINDOW)
+                        txt = (r.stdout or b"").decode("gbk", "replace")
+                        still = APP_EXE.lower() in txt.lower()
+                    except Exception:
+                        pass
+                    if still:
+                        L("RESULT: FAIL 无法结束正在运行的 %s" % APP_EXE)
+                        L("  原因：它以管理员权限运行，而安装器是普通权限")
+                        L("  请手动结束该进程（任务管理器），或用管理员"
+                          "身份运行安装器，然后重试")
+                        return False
+                    L("no running process found, continue")
+        except Exception as e:
+            L("kill block fail: %s" % e)
+
         os.makedirs(target, exist_ok=True)
 
         # 备份设备号
@@ -1386,18 +1446,56 @@ def _silent_install(payload: str, target: str) -> bool:
             L("backed up config.json")
 
         # 解压
+        #
+        # ★ 先删旧文件再解压
+        # ------------------
+        # zipfile.extract 的行为是"写入覆盖"，但 Windows 上
+        # 如果目标带只读属性，写入会 PermissionError。
+        # 显式删掉能规避（权限不足时照样抛，但会进 fail 列表被报出来）。
+        #
+        # ★ 统计失败数并影响结果
+        # ---------------------
+        # 早期只 `L("extract fail ...")` 记一笔，最后仍返回 OK。
+        # 实测主程序运行中重装时 162 个 .pyd 失败，但 RESULT 还是 OK，
+        # 用户装完起不来却以为装好了。
         import zipfile
         n = 0
+        fails = []
+        total = max(1, len(zipfile.ZipFile(payload).namelist()))
         with zipfile.ZipFile(payload) as z:
-            for nm in z.namelist():
+            names = z.namelist()
+            total = max(1, len(names))
+            for i, nm in enumerate(names):
                 if nm == "data/config.json" or nm.startswith("data/logs/"):
                     continue
                 try:
+                    dest = os.path.join(target, nm.replace("/", os.sep))
+                    if os.path.isfile(dest):
+                        try:
+                            os.chmod(dest, 0o666)
+                            os.remove(dest)
+                        except Exception:
+                            pass
                     z.extract(nm, target)
                     n += 1
                 except Exception as e:
+                    fails.append(nm)
                     L("extract fail %s: %s" % (nm, e))
-        L("extracted %d entries" % n)
+                if i % 200 == 0:
+                    L("  ... %d/%d" % (i, total))
+        L("extracted %d/%d entries (fail %d)"
+          % (n, total, len(fails)))
+
+        # 关键文件缺失 → 整体失败
+        if not os.path.exists(os.path.join(target, APP_EXE)):
+            L("RESULT: FAIL main exe missing after extract")
+            return False
+        if len(fails) > 20:
+            L("RESULT: FAIL too many extract failures (%d)" % len(fails))
+            return False
+        if fails:
+            L("WARN: %d files failed, listing first 10: %s"
+              % (len(fails), fails[:10]))
 
         # 恢复设备号
         if bak and os.path.exists(bak):
@@ -1467,18 +1565,22 @@ def _silent_install(payload: str, target: str) -> bool:
         except Exception as e:
             L("shortcut fail: %s" % e)
 
-        # 3) 版本校验 —— 装进去的必须等于安装包版本
+        # 3) 校验：落盘 exe 的哈希必须等于 payload 里的
         #
-        # 用 /health 探测而不是 --inspect：
-        # windowed exe 的 sys.stdout 是 None，print 会被静默丢弃。
+        # 不能启动 exe 探测版本 —— v0.1.5 起 manifest 要管理员，
+        # 安装器没有提权，subprocess 会被系统拒绝。
+        # 哈希比对直接验证「文件真的被覆盖了」，不需要权限。
         try:
-            v = _probe_version_static(target)
-            L("installed version: %s (expect %s)" % (v, APP_VER))
-            if v and v != APP_VER:
-                L("RESULT: VERSION MISMATCH %s != %s" % (v, APP_VER))
+            got = _file_sha256(os.path.join(target, APP_EXE))
+            want = _payload_exe_hash(payload)
+            L("exe hash: %s (expect %s)"
+              % (got[:16] or "(empty)", want[:16] or "(unknown)"))
+            if want and got != want:
+                L("RESULT: HASH MISMATCH %s != %s"
+                  % (got[:16], want[:16]))
                 return False
-            if not v:
-                L("WARN: version probe returned empty (health timeout)")
+            if not want:
+                L("WARN: payload exe hash unreadable, skipped")
         except Exception as e:
             L("verify fail: %s" % e)
 

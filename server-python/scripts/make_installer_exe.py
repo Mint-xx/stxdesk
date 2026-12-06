@@ -195,6 +195,14 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=[r'{icon}'],
+    # ★ 安装器必须要求管理员
+    #
+    # v0.1.5 起主程序 manifest 是 requireAdministrator。
+    # 如果它以管理员权限运行，普通权限的安装器 taskkill 会被拒
+    # （Access denied），_internal 下 162 个 .pyd 全部解压失败。
+    #
+    # 安装器提权后才有权结束主程序并覆盖文件。
+    uac_admin=True,
 )
 '''
 

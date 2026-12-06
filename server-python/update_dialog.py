@@ -241,13 +241,42 @@ class UpdateDialog(QDialog):
         self.btn_later.setEnabled(True)
 
     def _apply_and_quit(self):
-        """写替换脚本并退出主进程。"""
+        """写替换脚本并退出主进程。
+
+        ★ 按更新包类型分流
+        ------------------
+        我们发布的正式形态是 **onedir zip**（`stxdesk-host-win64.zip`，
+        163 MB），不是单 exe —— 单 exe 缺 `_internal/` 起不来。
+
+        · zip  → apply_zip()（备份 _internal → 解压覆盖 → 失败回滚）
+        · exe  → apply()（单文件替换）
+
+        `apply()` 的 args 默认从 ("--tray",) 改成了 ()，
+        更新完正常打开主界面 —— 否则用户点了「立即重启」
+        结果静默进托盘，以为失败。
+        """
         import updater
         try:
-            updater.apply(self.result_path, restart=True)
+            kind = updater.detect_update_kind(self.info)
+            self.lbl_status.setText(
+                "正在应用更新（%s）…" % ("完整包" if kind == "zip"
+                                        else "单文件"))
+            if kind == "zip":
+                r = updater.apply_zip(self.result_path, restart=True)
+            elif kind == "exe":
+                r = updater.apply(self.result_path, restart=True)
+            else:
+                self.lbl_status.setText(
+                    "更新包类型无法识别，请到 GitHub Releases 手动下载")
+                return
+            if not r.get("ok"):
+                self.lbl_status.setText(
+                    "无法应用更新：%s" % (r.get("error") or "未知错误"))
+                return
         except Exception as e:
             self.lbl_status.setText("无法应用更新：%s" % e)
             return
+
         # 主进程退出，bat 会在退出后替换文件并重启
         from PyQt5.QtWidgets import QApplication
         QApplication.quit()

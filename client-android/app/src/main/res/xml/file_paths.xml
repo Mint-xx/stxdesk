@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FileProvider 路径声明。
+
+  只暴露「下载目录」这一个子目录，不暴露整个外部存储 ——
+  否则任何拿到这个 provider 的应用都能读我们的私有文件。
+
+  用途：APK 自更新时把下载好的 apk 交给系统安装器。
+  系统安装器不接受 file:// URI（Android 7+ 严格模式），
+  必须用 content:// + FileProvider。
+-->
+<paths>
+    <external-files-path
+        name="downloads"
+        path="Download/" />
+</paths>
