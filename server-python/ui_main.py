@@ -1341,6 +1341,26 @@ class MainWindow(QMainWindow):
         if d.get("codec"):
             self.m_codec.set_value(str(d["codec"]))
 
+    def _toast(self, level: str, message: str):
+        """统一的提示入口（UI 各处都在调 `self._toast(...)`）。
+
+        ★ 为什么需要这个方法
+        ------------------
+        之前 `ui_main.py` 里有 13 处 `self._toast(...)` 调用，
+        但**从来没有定义过 `_toast`**，只有 `_on_toast`。
+        结果点「防火墙」开关时直接抛：
+
+            AttributeError: 'MainWindow' object has no attribute '_toast'
+
+        整个 UI 线程崩溃（日志里是 CRITICAL uncaught exception）。
+
+        这是第三次出现「引用了不存在的函数」（前两次是 log、_is_win）。
+        """
+        try:
+            self._on_toast(level, message)
+        except Exception:
+            log.info("toast[%s] %s", level, message)
+
     def _on_toast(self, level: str, message: str):
         if self._tray:
             icon = {"ok": QSystemTrayIcon.Information,

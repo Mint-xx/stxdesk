@@ -114,6 +114,8 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
     var portDraft by remember { mutableStateOf("443") }
     var tlsDraft by remember { mutableStateOf(true) }
     var hostDirty by remember { mutableStateOf(false) }
+    // 当前显示的是否为出厂默认地址（磁盘里没存过）
+    var isDefaultHost by remember { mutableStateOf(true) }
     var showServerDialog by remember { mutableStateOf(false) }
 
     // 默认值来自 BuildConfig，不写死
@@ -123,22 +125,34 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
 
     LaunchedEffect(Unit) {
         s = store.snapshot()
-        // ★ 有值必须原样展示，绝不用默认值覆盖
+
+        // ★★★ UI 必须显示实际生效的地址
         //
-        // 早期写法：`hostDraft = s.host.ifBlank { defaultHost }`
-        // 当 defaultHost 为空（BuildConfig.DEFAULT_SIGNAL_HOST = ""）时
-        // 用户明明存了域名，输入框却显示空 —— 看起来像"没保存"。
+        // 用户反馈：「输入框是空的，以为配置丢了。大退重进还是空的。」
         //
-        // 而且保存按钮的判定是 `hostDirty`，用户看到空框又改一次，
-        // 反而把真实的磁盘数据覆盖成空。
+        // 根因：磁盘里确实没存（首次安装、或点过恢复默认），
+        // 但 `Target.effectiveHost` 会自动兜底到出厂域名 ——
+        // 实际连接用的是 rtc.xiaoxue1.cc.cd，UI 却显示空白。
+        // 这是"视觉欺骗"：用户以为没配置，其实能连。
         //
-        // 正确逻辑：
-        //   磁盘有值  → 直接展示磁盘值
-        //   磁盘为空  → 展示空（占位符提示用户在 placeholder 里看）
-        hostDraft = s.host
+        // 正确做法：UI 显示的就是实际会用的值。
+        //   s.host 有值  -> 显示 s.host
+        //   s.host 为空  -> 显示出厂默认，并标记为"当前使用出厂默认地址"
+        val shown = if (s.host.isBlank())
+            com.stxdesk.remote.data.FactoryDefaults.SIGNAL_HOST
+        else
+            s.host
+        hostDraft = shown
         portDraft = s.port.toString()
         tlsDraft = s.tls
+        isDefaultHost = s.host.isBlank()
         loaded = true
+
+        android.util.Log.d("SETTINGS",
+            "loaded: stored=[${s.host}] shown=[$shown] " +
+            "isDefault=$isDefaultHost port=${s.port}")
+        com.stxdesk.remote.util.AppLog.i("SETTINGS",
+            "Loaded host=[$shown] (stored=[${s.host}])")
     }
 
     Column(
@@ -179,15 +193,24 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
                 label = { Text("域名 / IP", fontSize = 11.sp) },
                 // ★ placeholder 给具体示例
                 //
-                // 出厂 SIGNAL_HOST 是空串（绝不写死历史域名），
-                // 所以 placeholder 必须给出用户能照着填的样例，
-                // 否则他看到空框完全不知道该填什么。
+                // 出厂 SIGNAL_HOST 现在是 rtc.xiaoxue1.cc.cd（Cloudflare 隧道），
+                // 这里给样例是防止用户改了之后忘了原本是什么。
                 placeholder = {
                     Text(
-                        "stxdesk.yourdomain.com 或 192.168.1.100",
+                        "rtc.xiaoxue1.cc.cd 或 192.168.1.100",
                         fontSize = 12.sp,
                     )
                 },
+                // 磁盘里没存过时，明确告知"这是出厂默认"
+                supportingText = if (isDefaultHost) {
+                    {
+                        Text(
+                            "当前使用出厂默认地址",
+                            fontSize = 10.sp,
+                            color = Pal.TextSecondary,
+                        )
+                    }
+                } else null,
                 singleLine = true,
                 textStyle = TextStyle(
                     color = Pal.TextPrimary, fontSize = 14.sp,

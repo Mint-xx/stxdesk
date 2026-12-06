@@ -43,7 +43,7 @@ from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "stxdesk"
 APP_DESC = "P2P 远程控制 · 手机控制电脑"
-APP_VER = "0.1.10"
+APP_VER = "0.2.0"
 APP_EXE = "stxdesk-host.exe"
 
 
@@ -547,12 +547,39 @@ class Installer:
         self.var_auto = tk.BooleanVar(value=False)
         self.var_fw = tk.BooleanVar(value=True)
 
-        self._check(body, self.var_desk, "创建桌面快捷方式")
-        self._check(body, self.var_start, "安装完成后立即运行")
-        self._check(body, self.var_auto,
-                    "开机自动启动（静默进入托盘，不弹窗）")
-        self._check(body, self.var_fw,
-                    "添加防火墙规则（推荐；需要管理员权限）")
+        # ★★★ 升级模式：极简，不显示任何选项
+        #
+        # 用户要求：「检测到旧版本时，隐藏开机自启、快捷方式、安装路径
+        # 等所有选择！直接显示一个巨大的『开始升级』按钮，一键覆盖。」
+        #
+        # 理由：升级时这些选择已经存在（快捷方式在、自启配好了），
+        # 再问一遍只会让用户困惑"我是不是要重新选"。而且路径也不该
+        # 改 —— 改了就变成"装两份"。
+        if self.mode in (MODE_UPGRADE, MODE_REPAIR):
+            # 升级：路径锁定为旧路径，选项全部沿用旧配置
+            self.var_desk.set(True)
+            self.var_start.set(True)
+            self.var_auto.set(self._old_autostart())
+            self.var_fw.set(True)
+            tk.Label(
+                body,
+                text="升级模式：保留原有配置与设备号，直接覆盖程序文件。",
+                bg=C_BG, fg=C_OK, font=_font(9),
+                justify="left").pack(anchor="w", pady=(0, 4))
+            tk.Label(
+                body,
+                text="快捷方式 / 开机自启 / 防火墙规则 会按原设置保持。",
+                bg=C_BG, fg=C_DIM, font=_font(8),
+                justify="left").pack(anchor="w")
+        else:
+            tk.Label(body, text="安装选项", bg=C_BG, fg=C_MUTED,
+                     font=_font(9)).pack(anchor="w", pady=(0, 6))
+            self._check(body, self.var_desk, "创建桌面快捷方式")
+            self._check(body, self.var_start, "安装完成后立即运行")
+            self._check(body, self.var_auto,
+                        "开机自动启动（静默进入托盘，不弹窗）")
+            self._check(body, self.var_fw,
+                        "添加防火墙规则（推荐；需要管理员权限）")
 
         if not is_admin():
             tk.Label(body,
@@ -990,21 +1017,73 @@ class Installer:
             pass
 
     def _desktop_shortcut(self, target: str):
-        desk = os.path.join(os.environ.get("USERPROFILE", ""), "Desktop")
-        if not os.path.isdir(desk):
+        """在桌面创建快捷方式。
+
+        ★ 为什么不能用 %USERPROFILE%\\Desktop
+        ====================================
+        安装器是 requireAdministrator。提权后 `USERPROFILE` 可能仍然
+        指向原用户，但**进程的 shell 上下文切换到了管理员账户**，
+        用 `os.path.join(os.environ["USERPROFILE"], "Desktop")`
+        拿到的路径在部分场景下是管理员桌面 —— 用户看不到快捷方式。
+
+        正确做法，按优先级：
+          1) `SHGetFolderPath(CSIDL_COMMON_DESKTOPDIRECTORY)`
+             公共桌面（C:\\Users\\Public\\Desktop）—— 所有用户可见，
+             提权安装最可靠
+          2) `SHGetFolderPath(CSIDL_DESKTOPDIRECTORY)`
+             当前用户桌面
+          3) `%PUBLIC%\\Desktop`
+          4) `%USERPROFILE%\\Desktop`（最后兜底）
+        """
+        desk = self._desktop_dir()
+        if not desk:
+            return
+        ok = _make_lnk(os.path.join(desk, "%s.lnk" % APP_NAME),
+                       os.path.join(target, APP_EXE), "",
+                       "%s · %s" % (APP_NAME, APP_DESC))
+        log("desktop shortcut -> %s (ok=%s)" % (desk, ok))
+
+    @staticmethod
+    def _desktop_dir() -> str:
+        """用 Windows API 取桌面目录（提权安全的做法）。"""
+        # 1) 公共桌面（CSIDL_COMMON_DESKTOPDIRECTORY = 0x0019）
+        for csidl in (0x0019, 0x0010):        # COMMON_DESKTOP, DESKTOP
             try:
-                desk = subprocess.run(
-                    ["powershell", "-NoProfile", "-Command",
-                     "[Environment]::GetFolderPath('Desktop')"],
-                    capture_output=True, text=True, timeout=20,
-                    creationflags=CREATE_NO_WINDOW).stdout.strip()
+                import ctypes
+                buf = ctypes.create_unicode_buffer(260)
+                hr = ctypes.windll.shell32.SHGetFolderPathW(
+                    None, csidl, None, 0, buf)
+                if hr == 0 and buf.value and os.path.isdir(buf.value):
+                    return buf.value
             except Exception:
                 pass
-        if not desk or not os.path.isdir(desk):
-            return
-        _make_lnk(os.path.join(desk, "%s.lnk" % APP_NAME),
-                  os.path.join(target, APP_EXE), "",
-                  "%s · %s" % (APP_NAME, APP_DESC))
+
+        # 2) %PUBLIC%\Desktop
+        pub = os.environ.get("PUBLIC")
+        if pub:
+            p = os.path.join(pub, "Desktop")
+            if os.path.isdir(p):
+                return p
+
+        # 3) %USERPROFILE%\Desktop
+        up = os.environ.get("USERPROFILE")
+        if up:
+            p = os.path.join(up, "Desktop")
+            if os.path.isdir(p):
+                return p
+
+        # 4) PowerShell 兜底
+        try:
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "[Environment]::GetFolderPath('CommonDesktopDirectory')"],
+                capture_output=True, text=True, timeout=20,
+                creationflags=CREATE_NO_WINDOW).stdout.strip()
+            if out and os.path.isdir(out):
+                return out
+        except Exception:
+            pass
+        return ""
 
     def _startmenu_shortcuts(self, target: str):
         sm = os.path.join(os.environ.get("APPDATA", ""),
@@ -1111,12 +1190,45 @@ class Installer:
                 pass
 
     def _launch(self, target: str):
+        """启动主程序。
+
+        ★ 必须用 ShellExecuteW("runas") 而不是 subprocess.Popen
+        ======================================================
+        主程序的 manifest 是 `requireAdministrator`。
+        `subprocess.Popen` **不会触发 UAC 提权**，它会：
+
+            OSError: [WinError 740] 请求的操作需要提升
+
+        并且这个异常被 `except: pass` 吞掉 —— 用户装完发现
+        主程序没启动，App 连上去就报 `peer offline`。
+
+        正确做法：ShellExecuteW 的 "runas" 动词由 shell 处理，
+        会正常弹 UAC 并以管理员启动。
+        """
+        exe = os.path.join(target, APP_EXE)
+        if not os.path.exists(exe):
+            log("launch skipped: exe not found %s" % exe)
+            return
+
+        # 先试 runas（主程序需要管理员）
         try:
-            subprocess.Popen([os.path.join(target, APP_EXE)],
-                             cwd=target,
-                             close_fds=True)
-        except Exception:
-            pass
+            import ctypes
+            rc = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", exe, "", target, 1)   # 1 = SW_SHOWNORMAL
+            if int(rc) > 32:
+                log("launched via runas: rc=%d" % int(rc))
+                return
+            log("runas returned %d (user may have declined UAC)"
+                % int(rc))
+        except Exception as e:
+            log("runas failed: %s" % e)
+
+        # 兜底：直接 Popen（主程序若是 asInvoker 版本才有效）
+        try:
+            subprocess.Popen([exe], cwd=target, close_fds=True)
+            log("launched via Popen")
+        except Exception as e:
+            log("launch failed: %s" % e)
 
     # ------------------------------------------------------------ 收尾
     def finish(self, target: str):

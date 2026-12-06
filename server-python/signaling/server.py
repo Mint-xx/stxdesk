@@ -304,13 +304,55 @@ def make_app() -> web.Application:
     return app
 
 
+def _port_bind_error(port: int, err: Exception):
+    """端口绑定失败时弹窗。
+
+    windowed exe（console=False）下 sys.stderr 是 None，
+    print 被丢弃，用户只看到「双击没反应」。
+    必须弹窗说明是端口冲突，否则完全无法排查。
+    """
+    msg = (
+        "stxdesk 无法监听端口 %d\n\n"
+        "错误：%s\n\n"
+        "可能原因：\n"
+        "  · 该端口已被另一个 stxdesk 实例占用\n"
+        "    （请到任务管理器结束所有 stxdesk-host.exe）\n"
+        "  · 安全软件拦截了监听\n"
+        "  · 需要管理员权限（右键以管理员运行）\n\n"
+        "可在设置里换端口，或重启电脑后重试。"
+    ) % (port, err)
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, msg, "stxdesk 端口被占用", 0x30)
+    except Exception:
+        pass
+
+
 async def start(host: str = None, port: int = None) -> web.AppRunner:
     host = host or CFG.get("host")
     port = int(port or CFG.get("port"))
     app = make_app()
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
-    site = web.TCPSite(runner, host, port)
-    await site.start()
+
+    # ★ 绑定失败必须捕获并弹窗（用户要求）
+    #
+    # 常见原因：
+    #   · 8443 已被另一个 stxdesk 实例占用（旧进程没退干净）
+    #   · 安全软件拦截监听
+    #   · requireAdministrator 下某些 EDR 会查
+    #
+    # 之前直接抛异常，windowed exe 下 stderr 是 None，
+    # 用户只看到「双击没反应」—— 完全不知道是端口冲突。
+    try:
+        site = web.TCPSite(runner, host, port)
+        await site.start()
+    except OSError as e:
+        log.error("[SIGNAL] 端口 %d 绑定失败: %s", port, e)
+        print("[SIGNAL] 端口 %d 绑定失败: %s" % (port, e))
+        _port_bind_error(port, e)
+        raise
+
     log.info("signaling listening on http://%s:%d/ws", host, port)
+    print("[SIGNAL] listening on http://%s:%d/ws" % (host, port))
     return runner

@@ -76,7 +76,8 @@ class HostClient:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                log.warning("signaling link down: %s", e)
+                log.warning("[HOST] DISCONNECTED: %s", e)
+                print("[HOST] DISCONNECTED: %s" % e)
             self._connected.clear()
             if not self._running:
                 break
@@ -103,7 +104,9 @@ class HostClient:
                 "clientName": str(CFG.get("device_name")),
                 "proto": P.PROTO_VERSION,
             }))
-            log.info("signaling connected: %s", self.url)
+            # ★ 醒目日志（用户要求必须在日志里一眼看到）
+            log.info("[HOST] Connected to WS: %s", self.url)
+            print("[HOST] Connected to WS: %s" % self.url)
             self.backoff = 1.0
 
             async for raw in ws:
@@ -120,8 +123,15 @@ class HostClient:
                 mtype = msg.get("type")
                 if mtype == P.T_WELCOME:
                     self._connected.set()
-                    log.info("welcome: session=%s screen=%s",
-                             msg.get("sessionId"), msg.get("screen"))
+                    # ★ 注册确认（这是判断"EXE 有没有注册上"的唯一证据）
+                    try:
+                        _did = msg.get("deviceId") or CFG.device_id
+                        log.info("[HOST] Registered as deviceId=%s session=%s",
+                                 _did, msg.get("sessionId"))
+                        print("[HOST] Registered as deviceId=%s session=%s"
+                              % (_did, msg.get("sessionId")))
+                    except Exception:
+                        pass
                     continue
                 if mtype == P.T_ERROR:
                     log.warning("server error: %s %s", msg.get("code"),

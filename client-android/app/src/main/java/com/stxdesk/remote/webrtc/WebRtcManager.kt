@@ -398,12 +398,24 @@ class WebRtcManager(
 
     private fun createOffer() {
         val conn = pc ?: return
-        val constraints = MediaConstraints().apply {
-            mandatory.add(
-                MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
-            mandatory.add(
-                MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-        }
+
+        // ★★★ 关键修复：Unified Plan 下不能用 MediaConstraints
+        //
+        // 我们已经用 addTransceiver 显式声明了视频（RECV_ONLY）和
+        // 音频（SEND_RECV）。此时再加 OfferToReceiveVideo/Audio 约束，
+        // libwebrtc 会走 Plan B 兼容路径，生成**缺少方向属性**的
+        // m= 段。
+        //
+        // 实测后果（EXE 端日志）：
+        //   offer video: []  |  H264 rtpmap: []
+        //   aiortc setLocalDescription 抛：
+        //     ValueError: None is not in list
+        //     at and_direction -> sdp.DIRECTIONS.index(a)
+        //   （a 是 None，因为 offer 里没有 a=sendrecv/recvonly）
+        //
+        // 正确做法：方向由 addTransceiver 决定，createOffer 传空约束。
+        val constraints = MediaConstraints()
+
         conn.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(desc: SessionDescription?) {
                     com.stxdesk.remote.util.AppLog.i("SDP",

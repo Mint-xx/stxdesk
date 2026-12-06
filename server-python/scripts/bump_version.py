@@ -66,15 +66,37 @@ def current_version() -> str:
 
 
 def bump(v: str) -> str:
-    """末位 +1。0.1.0 → 0.1.1"""
+    """语义化版本递增（用户明确要求的规则）。
+
+    规则：
+        patch < 9   ->  patch 加 1        例 0.2.0 -> 0.2.1
+        patch >= 9  ->  minor 加 1，patch 归 0   例 0.2.9 -> 0.3.0
+
+    为什么不再用 0.1.10 / 0.1.11：
+      · 第三段超过 9 会让版本号看起来像日期，不直观
+      · 与 SemVer 实践惯例冲突（patch 通常保持个位）
+      · 用户要求：小修复走 patch，大更新走 minor
+
+    要手工升 minor 用 --set（例如 --set 0.3.0）。
+    """
     parts = v.split(".")
     while len(parts) < 3:
         parts.append("0")
     try:
-        parts[-1] = str(int(parts[-1]) + 1)
+        major = int(parts[0])
+        minor = int(parts[1])
+        patch = int(parts[2])
     except ValueError:
-        parts[-1] = "1"
-    return ".".join(parts[:3])
+        return "0.1.0"
+
+    patch += 1
+    if patch > 9:
+        minor += 1
+        patch = 0
+        if minor > 9:
+            major += 1
+            minor = 0
+    return "%d.%d.%d" % (major, minor, patch)
 
 
 def show():
