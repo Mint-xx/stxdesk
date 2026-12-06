@@ -487,6 +487,24 @@ class WebRtcManager(
 
     // ------------------------------------------------------------ 渲染
     fun attachRenderer(view: SurfaceViewRenderer) {
+        // 幂等：同一个 view 重复 attach 直接返回。
+        // Compose 的 update 块每次重组都会调这个，必须便宜且无副作用。
+        if (renderer === view) {
+            // 就算同一个 view，也要确保轨道还挂着
+            // （closePeer 会 removeSink，但 renderer 字段不清）
+            videoTrack?.let { t ->
+                if (rendererInited) {
+                    runCatching { t.addSink(view) }
+                } else {
+                    bindTrack(view, t)
+                }
+            }
+            return
+        }
+
+        // 换了一个 view（Activity 重建）→ 老的先摘掉
+        runCatching { videoTrack?.removeSink(renderer) }
+
         renderer = view
         view.setEnableHardwareScaler(true)
         view.setMirror(false)
@@ -525,20 +543,52 @@ class WebRtcManager(
 
     private fun bindTrack(view: SurfaceViewRenderer, track: VideoTrack) {
         // ★ SurfaceViewRenderer 自己就是 VideoSink，直接把轨道挂上去。
-        //   不要再额外 addSink 一个转发器去拿分辨率：多个 sink 会对同一帧
+        //   不要额外 addSink 一个转发器去拿分辨率：多个 sink 会对同一帧
         //   各自 release()，导致偶发 "Frame is not owned" 崩溃。
-        //   分辨率从 getStats 的 inbound-rtp frameWidth/frameHeight 取。
-        runCatching {
-            if (!rendererInited) {
-                view.init(eglContext, null)
-                rendererInited = true
+        //
+        // ★★ 必须在主线程 init
+        // ====================
+        // `SurfaceViewRenderer.init()` 会创建 EGL context 并绑定
+        // Surface。这些操作必须在有 Looper 的主线程做，否则：
+        //   · EglBase 创建失败（某些机型直接抛）
+        //   · 或创建成功但 SurfaceHolder 回调不在主线程，
+        //     onFrame 永远不来
+        //
+        // 而 attachRemote 是从 WebRTC 的 signaling 线程回调的
+        // （onAddTrack），不在主线程。
+        //
+        // 所以：init 投到主线程，addSink 也在主线程。
+        // 用 post 而不是 runBlocking，避免死锁（主线程可能在等别的锁）。
+        val doBind = Runnable {
+            runCatching {
+                if (!rendererInited) {
+                    view.init(eglContext, null)
+                    rendererInited = true
+                    com.stxdesk.remote.util.AppLog.i("VIDEO",
+                        "renderer init done (main thread)")
+                }
+                view.setScalingType(
+                    RendererCommon.ScalingType.SCALE_ASPECT_FIT)
+                track.addSink(view)
+                com.stxdesk.remote.util.AppLog.i("VIDEO",
+                    "addSink ok, view=${view.width}x${view.height} "
+                        + "trackState=${track.state()}")
+                log("renderer bound on main thread")
+            }.onFailure {
+                com.stxdesk.remote.util.AppLog.e("VIDEO",
+                    "bind failed: ${it.javaClass.simpleName}: ${it.message}")
+                log("renderer bind failed: ${it.message}")
             }
-            view.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
-            track.addSink(view)
-            com.stxdesk.remote.util.AppLog.i("VIDEO",
-                "renderer bind ok: ${view.width}x${view.height}")
-            log("renderer bound")
-        }.onFailure { log("renderer bind failed: ${it.message}") }
+        }
+
+        // 判断当前是否在主线程
+        val onMain = android.os.Looper.myLooper() ==
+            android.os.Looper.getMainLooper()
+        if (onMain) {
+            doBind.run()
+        } else {
+            view.post(doBind)
+        }
     }
 
     // ------------------------------------------------------------ DataChannel
@@ -1259,9 +1309,31 @@ class WebRtcManager(
         fileSinks.clear()
         channels.values.forEach { runCatching { it.close() } }
         channels.clear()
+
+        // ★ 先把 sink 从轨道上摘掉，再 dispose
+        //
+        // 直接 dispose 轨道时 SurfaceViewRenderer 内部可能还在
+        // 等一个未到达的帧，SDK 会打 "Sink not registered" 或崩。
+        runCatching { videoTrack?.removeSink(renderer) }
         runCatching { videoTrack?.dispose() }
         videoTrack = null
         audioTrack = null
+
+        // ★★ 关键：重置 rendererInited
+        //
+        // 这是黑屏的直接原因。
+        //
+        // closePeer 把 videoTrack 置 null，但 rendererInited 还是 true。
+        // 下次重连时 bindTrack 看到 rendererInited==true 就跳过
+        // view.init()，可 SurfaceViewRenderer 的 EGL 状态已经在
+        // detachRenderer/角度变化/Activity 重建时被释放了。
+        //
+        // 结果：addSink 成功、onFrame 不来、画面全黑、无任何错误日志。
+        //
+        // 正确做法：每次 closePeer 都把 init 状态清掉，
+        // 下次绑定时重新 init。
+        rendererInited = false
+
         runCatching {
             pc?.close()
             pc?.dispose()

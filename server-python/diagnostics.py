@@ -530,21 +530,6 @@ def check_startup() -> dict:
     if not _is_win():
         return {"ok": True, "detail": "非 Windows，跳过"}
 
-    # ---- 优先查计划任务（管理员自启的正确做法）
-    d = task_detail()
-    if d.get("exists"):
-        silent = bool(d.get("silent"))
-        highest = bool(d.get("highest"))
-        return {
-            "ok": True,
-            "detail": "已随登录启动（%s%s）"
-                      % ("管理员权限" if highest else "普通权限",
-                         "，静默只留托盘" if silent else "，会打开主界面"),
-            "silent": silent,
-            "admin": highest,
-            "method": "task",
-        }
-
     # ---- 回退查 Run 键（旧版本可能还留着）
     try:
         import winreg

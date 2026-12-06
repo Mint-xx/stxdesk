@@ -1029,14 +1029,36 @@ class RemoteVideoActivity : ComponentActivity() {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
 
             // ---- 视频层
+            //
+            // ★ 为什么需要 update 块
+            // ======================
+            // `factory` 只在**首次创建**时执行一次。如果那一刻
+            // `rtc` 还是 null（Activity 重建、或 setContent 早于
+            // WebRtcManager 构造），`rtc?.attachRenderer(this)` 会
+            // 静默跳过，之后**永远**不会重试 —— 表现为画面全黑。
+            //
+            // `update` 块在每次重组时都会执行，这里补一次绑定，
+            // 保证无论 factory 时机如何，最终都能挂上。
             AndroidView(
                 factory = { ctx ->
                     SurfaceViewRenderer(ctx).apply {
                         setBackgroundColor(AColor.BLACK)
+                        // ★ 不要在这里 retainFrame / setEnableHardwareScaler
+                        //   init 由 WebRtcManager.bindTrack 在主线程做，
+                        //   这里重复 init 会崩 "EglBase already initialized"
                         renderer = this
-                        rtc?.attachRenderer(this)
                         setOnTouchListener(TouchRelay())
+                        rtc?.attachRenderer(this)
                     }
+                },
+                update = { view ->
+                    // 每次重组兜底：如果 Manager 那边还没绑定，补一次。
+                    // attachRenderer 内部是幂等的（videoTrack 相同时
+                    // bindTrack 会因 `if (videoTrack === track) return`
+                    // 走不到，但 attachRenderer 本身每次都重设
+                    // scalingType，成本极低）。
+                    renderer = view
+                    rtc?.attachRenderer(view)
                 },
                 modifier = Modifier.fillMaxSize(),
             )

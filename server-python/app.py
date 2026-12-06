@@ -584,46 +584,19 @@ def _main_impl():
                 pass
         return 0 if not (r.get("hard_fail") or []) else 1
 
-    # ---- 管理员权限检查
+    # ---- 权限：只记录，不强制
     #
-    # 必须在 DPI / logging 之后、任何实质工作之前。
-    # 因为提权重启会让当前进程消失，太晚做会浪费一次初始化。
+    # 早期版本强制要求管理员（uac_admin + ensure_admin 提权重启）。
+    # 副作用太大：
+    #   · 拖拽文件失效（UIPI 隔离）
+    #   · 更新替换文件失败（管理员进程锁住的句柄杀不掉）
+    #   · 安全软件报警
+    #   · 每次启动弹 UAC
     #
-    # 例外：--diagnose / --show-code / --inspect 这类只读命令不强制提权
-    #        （用户可能只是想看设备号，没必要弹 UAC）
-    # 注意：argparse 的 --help 会在 parse_args 里直接 sys.exit，
-    # 走不到这里，所以不需要列进 _readonly_cmds
-    _readonly_cmds = (args.diagnose, args.show_code, args.inspect)
-    if any(_readonly_cmds):
-        _boot_trace("readonly-mode", admin=is_admin())
-    elif not is_admin():
-        _boot_trace("elevating")
-        ok = ensure_admin()
-        if ok:
-            _boot_trace("elevate-noop")
-        else:
-            # ensure_admin 返回 False 有两种情况：
-            #   · 已拉起提权实例（当前应退出，返回 0）
-            #   · 用户拒绝 UAC（返回 1）
-            # 用 is_admin 再确认一次来区分
-            if is_admin():
-                pass
-            else:
-                import ctypes as _c
-                try:
-                    _c.windll.user32.MessageBoxW(
-                        0,
-                        "stxdesk 需要管理员权限才能工作。\n\n"
-                        "原因：\n"
-                        "  · 键鼠注入需要 SendInput（普通权限下会被 UIPI 拦截）\n"
-                        "  · 添加防火墙规则需要提权\n"
-                        "  · 黑屏防窥和键鼠锁需要提权\n\n"
-                        "请在 UAC 提示里点「是」，或右键 exe 选"
-                        "「以管理员身份运行」。",
-                        "stxdesk 需要管理员权限", 0x30)
-                except Exception:
-                    pass
-                return 1
+    # 现在改为普通权限运行。需要管理员的单项功能
+    # （防火墙规则、计划任务自启）在用到时提示用户，
+    # 不做成启动门槛。
+    _boot_trace("admin-check", admin=is_admin())
 
     _boot_trace("dpi")
     set_dpi_aware()

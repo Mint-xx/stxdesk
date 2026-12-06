@@ -248,39 +248,35 @@ fun SettingsScreen(store: SettingsStore, onBack: () -> Unit) {
                     hostDirty = false
                 }
                 ActionChip("恢复默认", modifier = Modifier.weight(1f)) {
-                    // ★ 恢复出厂值，不是清空
+                    // ★ 恢复出厂值
                     //
-                    // 用户原话：「恢复默认为什么是直接清除选项而不是
-                    // 将现在的改成出厂自己的，如服务器从其他服务器
-                    // 变成 xiaoxue1.cc.cd 那个」。
+                    // 注意：FactoryDefaults.SIGNAL_HOST 现在是**空字符串**。
+                    // 不再写死任何历史域名（那是已废弃的旧主站，
+                    // 硬编码会把用户锁死在一个连不上的服务器上）。
                     //
-                    // 清空 = 让用户自己填，等于什么都没做。
-                    // 出厂时确实有确定值（FactoryDefaults），点一下
-                    // 就该回到刚装好的状态。
-                    hostDraft = com.stxdesk.remote.data.FactoryDefaults
-                        .SIGNAL_HOST
-                    portDraft = com.stxdesk.remote.data.FactoryDefaults
-                        .SIGNAL_PORT.toString()
-                    tlsDraft = com.stxdesk.remote.data.FactoryDefaults
-                        .SIGNAL_TLS
+                    // 恢复后如果为空，必须明确提示用户去填，
+                    // 不能静默失败。
+                    val fh = com.stxdesk.remote.data.FactoryDefaults.SIGNAL_HOST
+                    val fp = com.stxdesk.remote.data.FactoryDefaults.SIGNAL_PORT
+                    val ft = com.stxdesk.remote.data.FactoryDefaults.SIGNAL_TLS
+
+                    hostDraft = fh
+                    portDraft = fp.toString()
+                    tlsDraft = ft
                     hostDirty = true
                     scope.launch {
-                        store.setHost(com.stxdesk.remote.data.FactoryDefaults
-                            .SIGNAL_HOST)
-                        store.setPort(com.stxdesk.remote.data.FactoryDefaults
-                            .SIGNAL_PORT)
-                        store.setTls(com.stxdesk.remote.data.FactoryDefaults
-                            .SIGNAL_TLS)
+                        store.setHost(fh)
+                        store.setPort(fp)
+                        store.setTls(ft)
                     }
-                    s = s.copy(
-                        host = com.stxdesk.remote.data.FactoryDefaults
-                            .SIGNAL_HOST,
-                        port = com.stxdesk.remote.data.FactoryDefaults
-                            .SIGNAL_PORT,
-                        tls = com.stxdesk.remote.data.FactoryDefaults
-                            .SIGNAL_TLS,
-                    )
-                    updateMsg = "已恢复到出厂服务器配置"
+                    s = s.copy(host = fh, port = fp, tls = ft)
+
+                    updateMsg = if (fh.isBlank()) {
+                        "已清空服务器配置。请手动填写你的信令服务器域名，或扫码导入。"
+                    } else {
+                        "已恢复到出厂服务器配置"
+                    }
+
                 }
             }
 

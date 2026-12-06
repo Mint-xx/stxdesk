@@ -174,26 +174,69 @@ class PeerSession:
 
     # ------------------------------------------------------------ 编解码偏好
     def _prefer_codec(self):
-        """优先 H.264：Android 硬解支持最好，同码率下文字更清晰。"""
+        """优先 H.264：Android 硬解支持最好，同码率下文字更清晰。
+
+        ★ 为什么必须在 setRemoteDescription 之后调用
+        ============================================
+        `getTransceivers()` 在 offer 到达之前是**空列表**。
+        如果在 `__init__` 里调（早期做法），什么都不会发生 ——
+        被控端 answer 里仍然是 aiortc 的默认顺序：
+
+            VP8  → rtx(VP8) → H264(42001f) → H264(42e01f)
+
+        Android 端 MediaCodec 看到 VP8 排第一，可能：
+          · 选了 VP8 解码（但我们发的是 H.264）→ 黑屏
+          · 或拒绝整个 m=video → 黑屏
+
+        所以必须在 `setRemoteDescription(offer)` 之后、`createAnswer()`
+        之前重新应用一次。那时 transceiver 才存在。
+        """
         try:
             if not CFG.get("prefer_h264", True):
+                log.info("[codec] prefer_h264 disabled in config")
                 return
             from aiortc import RTCRtpSender
             caps = RTCRtpSender.getCapabilities("video")
-            h264 = [c for c in caps.codecs if c.mimeType.lower() == "video/h264"]
-            rtx = [c for c in caps.codecs if c.mimeType.lower() == "video/rtx"]
+            if caps is None:
+                log.warning("[codec] no video capabilities")
+                return
+
+            h264 = [c for c in caps.codecs
+                    if c.mimeType.lower() == "video/h264"]
+            rtx = [c for c in caps.codecs
+                   if c.mimeType.lower() == "video/rtx"]
             rest = [c for c in caps.codecs
                     if c.mimeType.lower() not in ("video/h264", "video/rtx")]
+
+            if not h264:
+                log.error("[codec] no H.264 in aiortc capabilities!")
+                return
+
+            # H.264 里再按 profile 排：42e01f (constrained baseline) 优先，
+            # 因为兼容性最好。42001f 是 baseline，部分老设备不支持。
+            h264.sort(key=lambda c: 0 if (c.parameters or {}).get(
+                "profile-level-id", "").lower().startswith("42e0") else 1)
+
             order = h264 + rest + rtx
+            applied = 0
             for tr in self.pc.getTransceivers():
+                kind = getattr(tr, "kind", None) or \
+                    getattr(getattr(tr, "receiver", None), "kind", None)
+                if kind != "video":
+                    continue
                 try:
                     tr.setCodecPreferences(order)
-                    log.info("codec preference: H.264 first")
-                    break
+                    applied += 1
                 except Exception as e:
-                    log.debug("setCodecPreferences failed: %s", e)
+                    log.warning("[codec] setCodecPreferences failed: %s", e)
+
+            log.info("[codec] H.264 first applied to %d transceiver(s); "
+                     "order=%s", applied,
+                     [c.mimeType + "/" +
+                      (c.parameters or {}).get("profile-level-id", "?")
+                      for c in order[:4]])
         except Exception as e:
-            log.debug("prefer codec skipped: %s", e)
+            log.warning("[codec] prefer codec skipped: %s", e)
 
     # ------------------------------------------------------------ 事件
     def _wire_events(self):
@@ -383,6 +426,26 @@ class PeerSession:
             RTCSessionDescription(sdp=sdp, type="offer"))
         self._remote_set = True
         await self._flush_ice()
+
+        # ★★ 必须在这里重新应用 codec 偏好
+        #
+        # 此刻 transceiver 才存在（由 offer 里的 m=video 创建）。
+        # 在 __init__ 里调时 getTransceivers() 还是空列表，
+        # 什么都不会发生 —— answer 里仍然是 VP8 优先，
+        # Android MediaCodec 可能因此拒绝 H.264 流 → 黑屏。
+        self._prefer_codec()
+
+        # 顺手把 offer 里的 m=video 情况记下来，便于排查
+        try:
+            import re as _re
+            vlines = [l for l in sdp.splitlines()
+                      if l.startswith("m=video")]
+            pt_lines = [l for l in sdp.splitlines()
+                        if l.startswith("a=rtpmap:") and "H264" in l.upper()]
+            log.info("[%s] offer video: %s | H264 rtpmap: %s",
+                     self.session_id, vlines, pt_lines)
+        except Exception:
+            pass
 
         answer = await self.pc.createAnswer()
         await self.pc.setLocalDescription(answer)
